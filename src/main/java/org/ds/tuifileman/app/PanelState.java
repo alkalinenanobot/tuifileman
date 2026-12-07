@@ -7,6 +7,7 @@ import org.ds.tuifileman.model.EntrySort;
 import org.ds.tuifileman.model.FileEntry;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -80,10 +81,26 @@ public final class PanelState {
         }
     }
 
-    /** Switches to another directory (e.g. a drive root). Returns an error or null. */
+    /**
+     * Resolves a path typed in a dialog against {@code base}; on Windows a bare drive such as {@code c:} means the
+     * drive root {@code c:\}, not the drive-relative path {@link Path#resolve} gives.
+     */
+    static Path resolveInput(Path base, String text) {
+        String stripped = text.strip();
+        char drive = stripped.length() == 2 && stripped.charAt(1) == ':' ? stripped.charAt(0) : 0;
+        if (RunCommand.WINDOWS && ((drive >= 'a' && drive <= 'z') || (drive >= 'A' && drive <= 'Z'))) {
+            stripped += "\\";
+        }
+        return base.resolve(stripped);
+    }
+
+    /** Switches to another directory (or to a file's parent with the cursor on that file). Returns an error or null. */
     public String goTo(Path target) {
+        Path normalized = target.toAbsolutePath().normalize();
+        Path file = !Files.isDirectory(normalized) && Files.exists(normalized, LinkOption.NOFOLLOW_LINKS)
+                && normalized.getParent() != null ? normalized : null;
         Path previous = directory;
-        directory = target.toAbsolutePath().normalize();
+        directory = file != null ? file.getParent() : normalized;
         cursor = 0;
         first = 0;
         String error = refresh();
@@ -93,6 +110,9 @@ public final class PanelState {
             return "Cannot open " + target + ": " + error;
         }
         leave(previous);
+        if (file != null) {
+            selectPath(directory.resolve(file.getFileName()));
+        }
         return null;
     }
 
@@ -483,13 +503,16 @@ public final class PanelState {
 
     /** Puts the cursor on a path (after going up) and scrolls so that it is in view, roughly in the middle. */
     private void selectPath(Path path) {
-        for (int i = 0; i < entries.size(); i++) {
-            if (entries.get(i).path().equals(path)) {
-                cursor = i;
-                if (lastVisibleRows > 0 && cursor >= lastVisibleRows) {
-                    first = Math.max(0, Math.min(cursor - lastVisibleRows / 2, entries.size() - lastVisibleRows));
+        String name = path.getFileName() == null ? null : path.getFileName().toString();
+        for (boolean exact : new boolean[] {true, false}) {
+            for (int i = 0; i < entries.size(); i++) {
+                if (exact ? entries.get(i).name().equals(name) : entries.get(i).path().equals(path)) {
+                    cursor = i;
+                    if (lastVisibleRows > 0 && cursor >= lastVisibleRows) {
+                        first = Math.max(0, Math.min(cursor - lastVisibleRows / 2, entries.size() - lastVisibleRows));
+                    }
+                    return;
                 }
-                return;
             }
         }
     }

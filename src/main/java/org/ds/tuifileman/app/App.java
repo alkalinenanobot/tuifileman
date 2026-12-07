@@ -711,7 +711,7 @@ public final class App {
         Path base = Archives.realDirectory(target.directory());
         TextInputDialog input = new TextInputDialogBuilder()
                 .setTitle("Go to path")
-                .setDescription("Directory:")
+                .setDescription("Path:")
                 .setInitialContent(base.toString())
                 .setTextBoxSize(new TerminalSize(56, 1))
                 .setValidator(text -> {
@@ -719,7 +719,7 @@ public final class App {
                         if (text.isBlank()) {
                             return "Path cannot be empty";
                         }
-                        base.resolve(text.strip());
+                        PanelState.resolveInput(base, text);
                         return null;
                     } catch (InvalidPathException e) {
                         return "Invalid path";
@@ -732,7 +732,7 @@ public final class App {
         pad(input, 1);
         String text = input.showDialog(gui());
         if (text != null) {
-            setStatus(target.goTo(base.resolve(text.strip())));
+            setStatus(target.goTo(PanelState.resolveInput(base, text)));
         }
     }
 
@@ -821,7 +821,7 @@ public final class App {
                         return "Destination cannot be empty";
                     }
                     try {
-                        Path path = base.resolve(text.strip());
+                        Path path = PanelState.resolveInput(base, text);
                         // one item to an existing file is a copy/move under that name (the conflict dialog follows)
                         return Files.exists(path) && !Files.isDirectory(path) && !(single && !endsWithSeparator(text))
                                 ? "Destination is a file" : null;
@@ -839,7 +839,7 @@ public final class App {
             status = verb + " cancelled";
             return;
         }
-        Path destination = base.resolve(text.strip()).normalize();
+        Path destination = PanelState.resolveInput(base, text).normalize();
         String newName = null;
         // One item and no trailing separator: an existing folder receives it, anything else is the new name
         // (a trailing \ or / forces "a folder with this name").
@@ -1705,7 +1705,7 @@ public final class App {
             Path folder;
             try {
                 String typed = where.getText().strip();
-                folder = root.resolve(typed.isEmpty() ? "." : typed).toAbsolutePath().normalize();
+                folder = (typed.isEmpty() ? root : PanelState.resolveInput(root, typed)).toAbsolutePath().normalize();
             } catch (InvalidPathException e) {
                 note.setText("Search in: not a valid path");
                 return;

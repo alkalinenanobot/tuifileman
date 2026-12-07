@@ -13,6 +13,8 @@ import org.ds.tuifileman.model.FileEntry;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Locale;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -262,5 +264,34 @@ class PanelStateTest {
         state.selectName("sub", ROWS);
         assertNull(state.enter());
         assertEquals(List.of("..", "large.txt", "small.txt"), names(state));
+    }
+
+    @Test
+    void goToAFileOpensItsParentAndSelectsTheFile() throws Exception {
+        Path deep = dir(root, "deep");
+        for (int i = 0; i < 20; i++) {
+            file(deep, String.format("f%02d.txt", i), "x");
+        }
+        PanelState state = panel();
+        state.ensureVisible(ROWS);
+        assertNull(state.goTo(deep.resolve("f15.txt")));
+        assertEquals(deep, state.directory());
+        assertEquals("f15.txt", state.current().name());
+        assertTrue(state.first() <= state.cursor() && state.cursor() < state.first() + ROWS,
+                "cursor " + state.cursor() + " must be inside the view starting at " + state.first());
+
+        assertNull(state.goTo(deep.resolve("f02.txt")));
+        assertEquals(deep, state.directory());
+        assertEquals("f02.txt", state.current().name());
+    }
+
+    @Test
+    void bareWindowsDriveResolvesToDriveRoot() {
+        Assumptions.assumeTrue(RunCommand.WINDOWS);
+        Path driveRoot = root.getRoot();
+        String bare = driveRoot.toString().substring(0, 2);
+        assertEquals(driveRoot, PanelState.resolveInput(root, bare.toLowerCase(Locale.ROOT)).toAbsolutePath().normalize());
+        assertEquals(driveRoot, PanelState.resolveInput(root, " " + bare.toUpperCase(Locale.ROOT) + " ").toAbsolutePath().normalize());
+        assertEquals(Path.of("Z:\\"), PanelState.resolveInput(root, "z:").toAbsolutePath().normalize());
     }
 }

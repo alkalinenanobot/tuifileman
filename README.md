@@ -57,7 +57,7 @@ Then:
 ```powershell
 tuifileman                                   # file manager; both panels open where they were last time
 tuifileman D:\src D:\backup                  # optional start folders: tuifileman [left [right]]
-java -jar target\tuifileman-0.9.0.jar        # the same from the jar
+java -jar target\tuifileman-0.10.2.jar       # the same from the jar
 tuifileman diff D:\a D:\b                    # command line mode, see below
 ```
 
@@ -90,7 +90,7 @@ The panel title shows the drive and its volume label; the path line shortens lon
 | `Alt+S` / `Alt+A` | Measure the marked folders (or the one under the cursor) / every folder of the panel: the total size replaces `<DIR>` in the size column, the message line shows the sum with file and folder counts, and a sort by size orders the measured folders. Marked folders count in the footer's selected size. The sizes stay until the panel is reloaded (`Ctrl+R`, a file operation, another folder). Links are not followed |
 | `Ctrl+R` | Refresh |
 | `Alt+F1` / `Alt+F2`, click on a panel title | Change the drive of the left / right panel; the last directory of each drive is remembered |
-| `Ctrl+L` | Go to a typed path |
+| `Ctrl+L` | Go to a typed path (a file opens its folder with the cursor on it) |
 | `Ctrl+D` | Bookmarks: `Enter` go, `Insert` add the current directory, `Delete` remove, type letters to search (`Up`/`Down` next/previous match, `Esc` clears) |
 | `Ctrl+C` / `Ctrl+K` | Copy the names / full paths of the marked entries (or of the one under the cursor) to the system clipboard, one per line (not inside an archive) |
 | `F10` | Quit |
@@ -463,9 +463,9 @@ Needs a JDK 25+ and Maven. The console backend is JNA with the Win32 API on Wind
 terminal on Linux.
 
 ```powershell
-mvn package                                  # fat jar: target\tuifileman-0.9.0.jar (runs the JUnit tests first)
+mvn package                                  # fat jar: target\tuifileman-0.10.2.jar (runs the JUnit tests first)
 mvn test                                     # tests only
-java -jar target\tuifileman-0.9.0.jar
+java -jar target\tuifileman-0.10.2.jar
 .\native\native.ps1 -Build                   # GraalVM native exe from the fat jar: target\dist\tuifileman.exe (single file)
 .\native\package.ps1                         # release zip + SHA-256 in target\release
 ```

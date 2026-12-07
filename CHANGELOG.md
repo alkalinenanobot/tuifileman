@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.2
+
+- Go to path (`Ctrl+L`): a file path opens its parent folder with the cursor on that file instead of being refused as
+  not a directory.
+- Windows: a bare drive letter such as `c:` in the find, go-to-path and copy/move dialogs resolves to the drive root
+  `C:\` instead of a drive-relative path.
+
 ## 0.10.1
 
 - Folder size measures all selected folders at once on one shared thread pool (top-level folders and their
