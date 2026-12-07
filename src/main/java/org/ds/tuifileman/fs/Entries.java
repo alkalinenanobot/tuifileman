@@ -61,9 +61,16 @@ public final class Entries {
         }
     }
 
-    /** A real directory that can be descended into: not a symbolic link and not a junction or mount point. */
-    public static boolean isPlainDirectory(BasicFileAttributes attrs) {
-        return attrs.isDirectory() && !attrs.isSymbolicLink() && !attrs.isOther();
+    /**
+     * A directory that is descended into: a real directory, and also a Windows reparse point that holds content
+     * of its own (a OneDrive or other cloud placeholder folder); not a symbolic link, junction or mount point.
+     * Only a directory that is a reparse point costs a native call.
+     */
+    public static boolean isPlainDirectory(Path path, BasicFileAttributes attrs) {
+        if (!attrs.isDirectory() || attrs.isSymbolicLink()) {
+            return false;
+        }
+        return !attrs.isOther() || WindowsFiles.holdsContent(path);
     }
 
     /** The text shown for a failure: its message, or the exception's simple class name when it has none. */

@@ -30,6 +30,7 @@ public final class WindowsFiles {
     /** Set in the tag of every reparse point that names another file (junction, symbolic link). */
     private static final int NAME_SURROGATE = 0x20000000;
     private static final int ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 = 1177;
+    private static final int ERROR_NOT_A_REPARSE_POINT = 4390;
 
     interface Api extends StdCallLibrary {
         Pointer CreateFileW(WString name, int access, int share, Pointer security, int disposition,
@@ -65,7 +66,7 @@ public final class WindowsFiles {
     }
 
     /**
-     * Whether {@code folder}, a reparse point, holds content of its own (a cloud placeholder folder, for
+     * Whether {@code folder}, listed as a reparse point, holds content of its own (a cloud placeholder folder, for
      * example) rather than naming another folder as a junction does. False when its tag cannot be read.
      */
     public static boolean holdsContent(Path folder) {
@@ -73,7 +74,11 @@ public final class WindowsFiles {
             return false;
         }
         try {
-            return (tag(reparseData(folder)) & NAME_SURROGATE) == 0;
+            byte[] data = reparseData(folder, true);
+            // null: the listing shows a reparse point that the opened folder does not, which is how the cloud
+            // files driver (OneDrive) shows its placeholders to programs other than the sync engine; junctions
+            // and symbolic links are never hidden like that
+            return data == null || (tag(data) & NAME_SURROGATE) == 0;
         } catch (IOException e) {
             return false;
         }
@@ -89,7 +94,7 @@ public final class WindowsFiles {
         if (API == null) {
             throw new IOException("Cannot copy a junction here");
         }
-        byte[] data = reparseData(source);
+        byte[] data = reparseData(source, false);
         int tag = tag(data);
         if (tag != IO_REPARSE_TAG_MOUNT_POINT) {
             throw new IOException(String.format("Cannot copy this kind of link (reparse tag 0x%08X)", tag));
@@ -148,14 +153,21 @@ public final class WindowsFiles {
         return text.startsWith("\\\\") ? "\\\\?\\UNC\\" + text.substring(2) : "\\\\?\\" + text;
     }
 
-    private static byte[] reparseData(Path path) throws IOException {
+    /** The reparse data of {@code path}; null when it is not a reparse point and {@code hiddenAsNull}. */
+    private static byte[] reparseData(Path path, boolean hiddenAsNull) throws IOException {
         Pointer handle = open(path, FILE_READ_ATTRIBUTES);
         try {
             byte[] buffer = new byte[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
             IntByReference returned = new IntByReference();
-            if (!API.DeviceIoControl(handle, FSCTL_GET_REPARSE_POINT, null, 0, buffer, buffer.length, returned, null)
-                    || returned.getValue() < 8) {
-                throw failure("Cannot read link " + path, Native.getLastError());
+            if (!API.DeviceIoControl(handle, FSCTL_GET_REPARSE_POINT, null, 0, buffer, buffer.length, returned, null)) {
+                int error = Native.getLastError();
+                if (hiddenAsNull && error == ERROR_NOT_A_REPARSE_POINT) {
+                    return null;
+                }
+                throw failure("Cannot read link " + path, error);
+            }
+            if (returned.getValue() < 8) {
+                throw failure("Cannot read link " + path, ERROR_NOT_A_REPARSE_POINT);
             }
             return Arrays.copyOf(buffer, returned.getValue());
         } finally {
@@ -182,7 +194,7 @@ public final class WindowsFiles {
             case 2, 3 -> "not found";
             case 5 -> "access denied";
             case 32 -> "in use by another program";
-            case 4390 -> "not a link";
+            case ERROR_NOT_A_REPARSE_POINT -> "not a link";
             default -> "Windows error " + error;
         };
         return new IOException(what + ": " + reason);

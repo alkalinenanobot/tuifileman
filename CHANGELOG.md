@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.3
+
+- Windows: OneDrive (cloud placeholder) folders are entered like ordinary folders by find, folder size, delete and
+  copy instead of being skipped as links; a search from `C:\` now finds files inside OneDrive. Junctions and symbolic
+  links are still not followed.
+
 ## 0.10.2
 
 - Go to path (`Ctrl+L`): a file path opens its parent folder with the cursor on that file instead of being refused as

@@ -289,7 +289,7 @@ public final class DirSizeJob implements Job {
                         if (cancelled) {
                             return;
                         }
-                        if (Entries.isPlainDirectory(attrs)) {
+                        if (Entries.isPlainDirectory(path, attrs)) {
                             subs.add(new Walk(-1, path, bytes, files, folders, unreadable).fork());
                         } else {
                             here[0] += attrs.size();

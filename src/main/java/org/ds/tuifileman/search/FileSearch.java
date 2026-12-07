@@ -309,7 +309,7 @@ public final class FileSearch {
                         return;
                     }
                     boolean nameMatches = nameFilter.test(name);
-                    if (Entries.isPlainDirectory(attrs)) {
+                    if (Entries.isPlainDirectory(path, attrs)) {
                         if (nameMatches && textPattern == null) {
                             report(new Hit(archive, folderText, name, true, 0, attrs.lastModifiedTime().toMillis(), 0, ""));
                         }

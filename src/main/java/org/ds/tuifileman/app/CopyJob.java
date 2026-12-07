@@ -315,7 +315,7 @@ public final class CopyJob implements Job {
                 incomplete[top] = true;
                 continue;
             }
-            boolean directory = isFolder(source, attrs);
+            boolean directory = Entries.isPlainDirectory(source, attrs);
             if (move && target.equals(source) && !source.getFileName().toString().equals(name)) {
                 // only the letter case changes (a.txt -> A.txt on a case-insensitive file system)
                 renames.add(new Path[] {source, target});
@@ -397,15 +397,6 @@ public final class CopyJob implements Job {
         } catch (IOException e) {
             return false;
         }
-    }
-
-    /**
-     * A folder that is descended into and copied entry by entry: a real folder, and also a Windows reparse point
-     * that holds content of its own (a cloud placeholder folder) rather than naming another folder like a junction.
-     */
-    private static boolean isFolder(Path path, BasicFileAttributes attrs) {
-        return Entries.isPlainDirectory(attrs)
-                || attrs.isDirectory() && attrs.isOther() && WindowsFiles.holdsContent(path);
     }
 
     private static boolean isLink(Path path) {
@@ -512,7 +503,7 @@ public final class CopyJob implements Job {
                             || existing.contains(name.toLowerCase(Locale.ROOT)))
                             && Files.exists(to, LinkOption.NOFOLLOW_LINKS);
                     // A junction or other link is copied as a link, never descended into.
-                    if (isFolder(path, attrs)) {
+                    if (Entries.isPlainDirectory(path, attrs)) {
                         if (exists && !Files.isDirectory(to)) {
                             errors.add(new Problem(to.toString(), "A file with this name already exists"));
                             incomplete[top] = true;

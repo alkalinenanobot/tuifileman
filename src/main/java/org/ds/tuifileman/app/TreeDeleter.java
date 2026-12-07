@@ -52,7 +52,7 @@ final class TreeDeleter {
                 return 1;
             }
             total.incrementAndGet();
-            if (Entries.isPlainDirectory(attrs)) {
+            if (Entries.isPlainDirectory(root, attrs)) {
                 pool.invoke(new Count(root, total, cancelled));
             }
         } finally {
@@ -82,7 +82,7 @@ final class TreeDeleter {
                 @Override
                 public void entry(Path path, BasicFileAttributes attrs) {
                     total.incrementAndGet();
-                    if (Entries.isPlainDirectory(attrs)) {
+                    if (Entries.isPlainDirectory(path, attrs)) {
                         subs.add(new Count(path, total, cancelled));
                     }
                 }
@@ -106,7 +106,7 @@ final class TreeDeleter {
                 listener.failed(root, e);
                 return;
             }
-            if (Entries.isPlainDirectory(attrs)) {
+            if (Entries.isPlainDirectory(root, attrs)) {
                 pool.invoke(new Delete(root));
             } else {
                 deleteOne(root);
@@ -135,7 +135,7 @@ final class TreeDeleter {
                     if (cancelled.getAsBoolean()) {
                         return;
                     }
-                    if (Entries.isPlainDirectory(attrs)) {
+                    if (Entries.isPlainDirectory(path, attrs)) {
                         subs.add(new Delete(path));
                     } else {
                         deleteOne(path);
