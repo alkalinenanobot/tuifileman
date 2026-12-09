@@ -389,7 +389,9 @@ class CliContractTest {
         assertEquals(1, none.exit());
         assertEquals("", none.out());
         assertEquals(4, Cmd.run("find", "-q", dir.resolve("no-such-folder").toString()).exit());
-        assertEquals(2, Cmd.run("find", "-q", dir.resolve("a.txt").toString()).exit(), "a file is not a folder");
+        Cmd.Result file = Cmd.run("find", "-q", dir.resolve("a.txt").toString());
+        assertEquals(0, file.exit(), file.err());
+        assertEquals(List.of(dir.resolve("a.txt").toString()), file.outLines(), "a file is searched alone");
         assertEquals(2, Cmd.run("find", "-q", "--depth", "0", dir.toString()).exit());
         assertEquals(2, Cmd.run("find", "-q", "-f", "xml", dir.toString()).exit());
     }
@@ -450,6 +452,34 @@ class CliContractTest {
         assertEquals(dir.resolve("a.txt") + ":1: x, \"y\" needle", text.outLines().get(0));
         Cmd.Result summary = Cmd.run("find", "-q", "-S", dir.toString());
         assertTrue(summary.out().startsWith("matches"), summary.out());
+    }
+
+    @Test
+    void findSearchesASingleFileAlsoInsideAnArchiveAndTakesTheFallbackEncoding() throws Exception {
+        Path archive = dir.resolve("p.zip");
+        try (java.io.OutputStream out = Files.newOutputStream(archive);
+             java.util.zip.ZipOutputStream zip = new java.util.zip.ZipOutputStream(out)) {
+            for (String entry : List.of("sub/early.c", "other/early.c")) {
+                zip.putNextEntry(new java.util.zip.ZipEntry(entry));
+                zip.write("int needle;\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                zip.closeEntry();
+            }
+        }
+        Cmd.Result one = Cmd.run("find", "-q", "-T", "needle", archive + "!/sub/early.c");
+        assertEquals(0, one.exit(), one.err());
+        assertEquals(List.of(archive + "!/sub/early.c:1: int needle;"), one.outLines());
+
+        // 0xF5 is o with double acute in windows-1250, o with tilde in windows-1252; the regex escape keeps the
+        // argument ASCII
+        Path hu = dir.resolve("hu.txt");
+        Files.write(hu, ("x".repeat(9000) + "\nt\u00f5r\n").getBytes(java.nio.charset.Charset.forName("windows-1252")));
+        assertEquals(1, Cmd.run("find", "-q", "--fallback-encoding", "windows-1252", "--regex", "-T", "t\\u0151r",
+                hu.toString()).exit());
+        Cmd.Result hungarian = Cmd.run("find", "-q", "--fallback-encoding", "windows-1250", "--regex", "-T",
+                "t\\u0151r", hu.toString());
+        assertEquals(0, hungarian.exit(), hungarian.err());
+        assertEquals(2, Cmd.run("find", "-q", "--fallback-encoding", "UTF-8", "-T", "x", hu.toString()).exit(),
+                "not a single-byte charset");
     }
 
     @Test

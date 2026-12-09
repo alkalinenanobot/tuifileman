@@ -111,6 +111,13 @@ public final class Config {
             # 2s (default), 90s, 5m, 1h; 0 = the times must be exactly equal.
             time_tolerance = 2s
 
+            [text]
+            # Bytes that are not UTF-8 are read in this single-byte charset: by find (also inside a file that is
+            # UTF-8 elsewhere) and by the viewer, the editor and file compare (a whole file that is not UTF-8).
+            # windows-1252 (default), windows-1250, ISO-8859-2, ... or native (the system code page when it is a
+            # single-byte one, else windows-1252). find --fallback-encoding overrides it.
+            fallback_encoding = windows-1252
+
             # Not settings of this file: command-line options (--theme, --time-tolerance, --threads, ...), the
             # environment (NO_COLOR, TFM_TRACE) and -Dtfm.threads=N. The full reference is CONFIG.md in the repository.
             """;

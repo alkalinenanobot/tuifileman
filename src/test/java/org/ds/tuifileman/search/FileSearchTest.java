@@ -5,10 +5,12 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.ds.tuifileman.Fixtures;
+import org.ds.tuifileman.config.FallbackEncoding;
 import org.ds.tuifileman.search.FileSearch.Hit;
 import org.ds.tuifileman.search.FileSearch.Query;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -16,14 +18,41 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class FileSearchTest {
+    private static final Charset CP1252 = Charset.forName("windows-1252");
+
     @TempDir
     Path root;
 
     private FileSearch last;
+
+    @BeforeEach
+    void independentOfTheIniFile() {
+        FallbackEncoding.use(CP1252);
+    }
+
+    @AfterEach
+    void backToTheIniFile() {
+        FallbackEncoding.use(null);
+    }
+
+    private static Path write(Path file, byte[]... parts) throws IOException {
+        java.io.ByteArrayOutputStream all = new java.io.ByteArrayOutputStream();
+        for (byte[] part : parts) {
+            all.writeBytes(part);
+        }
+        return Files.write(file, all.toByteArray());
+    }
+
+    /** 20 000 bytes of ASCII in 200 lines: more than the sniffed start of a file. */
+    private static byte[] asciiHeader() {
+        return ("x".repeat(99) + "\n").repeat(200).getBytes(StandardCharsets.US_ASCII);
+    }
 
     private List<String> find(String names, boolean archives, String text, boolean matchCase, int depth) {
         last = new FileSearch(new Query(root, names, archives, text, matchCase, depth));
@@ -211,6 +240,74 @@ class FileSearchTest {
         assertEquals(List.of(), search("e.ror [0-9]+", false, false, FileSearch.UNLIMITED), "literal without regex");
         assertEquals(List.of(), search("\\s+$", true, false, FileSearch.UNLIMITED), "the CR of a line is not part of it");
         assertEquals(2, search("[0-9]\\z", true, false, FileSearch.UNLIMITED).size(), "\\z is the end of the line, CR or not");
+    }
+
+    @Test
+    void fallbackBytesAfterALongAsciiStartAreReadInTheFallbackCharset() throws Exception {
+        byte[] line = "/* N\u00b7m */\n".getBytes(CP1252);
+        write(root.resolve("late.c"), asciiHeader(), line);
+        write(root.resolve("early.c"), line);
+
+        List<Hit> hits = search("n\u00b7m", false, false, FileSearch.UNLIMITED);
+        assertEquals(2, hits.size(), "a non-ASCII text is found late in the file as well");
+        for (Hit hit : hits) {
+            assertEquals("/* N\u00b7m */", hit.snippet());
+        }
+        List<Hit> ascii = search("m */", false, false, FileSearch.UNLIMITED);
+        Hit late = ascii.stream().filter(hit -> hit.name().equals("late.c")).findFirst().orElseThrow();
+        assertEquals(201, late.line());
+        assertEquals("/* N\u00b7m */", late.snippet(), "no replacement character in the snippet");
+        assertEquals(List.of("/* N\u00b7m */", "/* N\u00b7m */"),
+                search("N.m \\*/$", true, true, FileSearch.UNLIMITED).stream().map(Hit::snippet).toList());
+    }
+
+    @Test
+    void utf8AndFallbackBytesMixedAfterAnAsciiStartAreBothFound() throws Exception {
+        write(root.resolve("mixed.txt"), asciiHeader(), "caf\u00e9\n".getBytes(StandardCharsets.UTF_8),
+                "20\u00b0C\n".getBytes(CP1252));
+
+        assertEquals(201, search("CAF\u00c9", false, false, FileSearch.UNLIMITED).get(0).line());
+        Hit degrees = search("\u00b0c", false, false, FileSearch.UNLIMITED).get(0);
+        assertEquals(202, degrees.line());
+        assertEquals("20\u00b0C", degrees.snippet());
+    }
+
+    @Test
+    void theFallbackCharsetIsTheConfiguredOne() throws Exception {
+        // 0xF5 is \u0151 (o with double acute) in windows-1250 and \u00f5 (o with tilde) in windows-1252
+        write(root.resolve("hu.txt"), asciiHeader(), new byte[] {'t', (byte) 0xF5, 'r', '\n'});
+
+        assertEquals(List.of(), search("t\u0151r", false, false, FileSearch.UNLIMITED));
+        assertEquals("t\u00f5r", search("t\u00f5r", false, false, FileSearch.UNLIMITED).get(0).snippet());
+        FallbackEncoding.use(Charset.forName("windows-1250"));
+        assertEquals("t\u0151r", search("T\u0150R", false, false, FileSearch.UNLIMITED).get(0).snippet());
+    }
+
+    @Test
+    void aByteThatOnlyStartsAUtf8SequenceAtTheEndOfTheFileIsAFallbackCharacter() throws Exception {
+        // 0xE9 (e acute in windows-1252) would start a three byte UTF-8 sequence, but the file ends there
+        write(root.resolve("end.txt"), asciiHeader(), new byte[] {'c', 'a', 'f', (byte) 0xE9});
+
+        assertEquals("caf\u00e9", search("caf\u00e9", false, false, FileSearch.UNLIMITED).get(0).snippet());
+        assertEquals("caf\u00e9", search("caf\u00e9", false, true, FileSearch.UNLIMITED).get(0).snippet());
+    }
+
+    @Test
+    void aSingleFileIsSearchedAloneAndTheNameFilterStillApplies() throws Exception {
+        Path file = Fixtures.file(root, "sub/early.c", "int needle;\n");
+        Fixtures.file(root, "other/early.c", "int needle;\n");
+
+        last = new FileSearch(new Query(file, "", false, "needle", false, FileSearch.UNLIMITED));
+        last.run();
+        Hit hit = last.poll();
+        assertNotNull(hit);
+        assertEquals(file.toString(), hit.path());
+        assertEquals(null, last.poll());
+        assertEquals(1, last.examined());
+        assertEquals(null, last.error());
+        last = new FileSearch(new Query(file, "*.h", false, "needle", false, FileSearch.UNLIMITED));
+        last.run();
+        assertEquals(null, last.poll());
     }
 
     @Test

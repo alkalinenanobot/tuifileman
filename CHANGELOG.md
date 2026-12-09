@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.12.0
+
+- Find (`Alt+F7`, `find`): a file whose first 8 KB are ASCII is no longer taken for plain UTF-8. It is read as UTF-8
+  where the bytes are valid UTF-8 and in the fallback charset everywhere else, so a windows-1252 `µ`, `°` or `·`
+  after a long ASCII header (or both encodings mixed in one file) is found and shown right instead of as `�`. A
+  non-ASCII search text is looked for both as UTF-8 and in the fallback charset.
+- New setting `[text] fallback_encoding` (default `windows-1252`, or any single-byte charset such as `windows-1250`,
+  or `native` for a single-byte system code page) and `find --fallback-encoding`. The viewer, the editor and file
+  compare use the same setting instead of the system code page, which was UTF-8 (no fallback) on Linux.
+- The viewer (`F3`) checks the first 16 MB of a file whose start is ASCII or UTF-8, so a later byte that is not
+  UTF-8 makes it show the whole file in the fallback charset.
+- `find FILE`: a single file, on disk or inside an archive (`find pack.zip!/sub/early.c`), is searched alone
+  instead of being refused (`-N` still applies to its name, `-x`, `-g` and `--depth` do not). A file with an archive
+  extension or zip content is still searched as an archive.
+
 ## 0.11.0
 
 - `find --regex`: `--text` is a Java regular expression, matched one line at a time (case-insensitive unless

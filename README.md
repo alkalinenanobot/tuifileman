@@ -57,7 +57,7 @@ Then:
 ```powershell
 tuifileman                                   # file manager; both panels open where they were last time
 tuifileman D:\src D:\backup                  # optional start folders: tuifileman [left [right]]
-java -jar target\tuifileman-0.11.0.jar       # the same from the jar
+java -jar target\tuifileman-0.12.0.jar       # the same from the jar
 tuifileman diff D:\a D:\b                    # command line mode, see below
 ```
 
@@ -258,7 +258,8 @@ A dialog asks for:
   (e.g. `*.txt,*.ini`); a pattern without a wildcard matches names that contain it; names never match case
   sensitively;
 - optional text the files must contain: case-insensitive unless "Match case"; binary files are skipped;
-  UTF-8, UTF-16 with BOM and Windows-1252 text is read;
+  UTF-8, UTF-16 with BOM and single-byte text is read; bytes that are not UTF-8, also late in a file that starts
+  as ASCII, are read in the fallback charset (`[text] fallback_encoding`, default windows-1252);
 - a maximum depth (empty = all levels, `1` = only that folder);
 - "Search in archives" (off by default): zip, jar, war, ear, apk, aar, whl, nupkg and vsix files are searched as
   folders one level deeper; archives inside archives are not.
@@ -360,16 +361,19 @@ tuifileman help copy                            # all options
   A folder below the roots that cannot be read (e.g. access denied) is left out on both sides, never treated
   as empty: `diff` and `sync` list it as an error on stderr, count it as `unreadable` in the summaries and
   exit 3. An unreadable root is a fatal error (exit 4).
-- `find FOLDER` (the engine of Alt+F7, same rules: `-N/--name` wildcards `*` `?`, several patterns separated
+- `find FOLDER|ARCHIVE|FILE` (the engine of Alt+F7, same rules: `-N/--name` wildcards `*` `?`, several patterns separated
   by `,`/`;` or by repeating the option, a pattern without a wildcard matches names that contain it, names
   never case sensitive; `-T/--text` content, `--match-case`, `--regex` (the text is a Java regular expression,
   matched one line at a time, so a match never spans lines), `--all-matches` (every matching line of a file, not
-  only the first; `--limit` then counts matching lines); `-A/--archives`; `-d/--depth N`, 1 = the folder
+  only the first; `--limit` then counts matching lines), `--fallback-encoding CS` (the single-byte charset for
+  bytes that are not UTF-8, default from `[text] fallback_encoding`, else windows-1252, see CONFIG.md);
+  `-A/--archives`; `-d/--depth N`, 1 = the folder
   only; `--limit N`, `--sort`; `-x/--exclude GLOB`, `-g/--gitignore` and `--ignore-file FILE` as in `diff`:
   an excluded or ignored folder is not entered, `.git` is only skipped with `-x .git`). FOLDER may also be an
-  archive file (zip, jar, docx ...; read through the JDK zip support, so it is searched as a folder and every
-  hit is `archive!/path`) or a folder inside one (`pack.zip!/dir`); `-A` is then not needed. The folder is
-  required. Read-only. stdout: absolute paths, printed as they are
+  archive file (zip, jar, docx ...: an archive extension or zip content; read through the JDK zip support, so it
+  is searched as a folder and every hit is `archive!/path`) or a folder inside one (`pack.zip!/dir`); `-A` is then
+  not needed. Any other FILE, on disk or inside an archive (`pack.zip!/dir/file.c`), is searched alone: `-N` still
+  applies to its name, `-x`, `-g` and `--depth` do not. Read-only. stdout: absolute paths, printed as they are
   found (so a long search shows results at once and `find ... | head` stops early) in no fixed order, unless
   `--sort` waits for the end and lists them in path order (json is one document and always in path order); with `--text`
   `path:line: text` (one line per matching line with `--all-matches`); `-f text|json|jsonl|csv|none` and
@@ -386,7 +390,7 @@ tuifileman help copy                            # all options
 - `diff LEFT RIGHT` with two files prints a unified diff (like `diff -u`, `--- left`/`+++ right`, `@@` hunks) on
   stdout: `-U/--unified N` context lines (default 3), `-w/--ignore-space`, `-i/--ignore-case`, `-f none` for the
   exit code only. It is the line comparison of the file manager's Ctrl+F3, so the same text detection applies
-  (UTF-8 with or without BOM, UTF-16, else the system code page; files over 32 MB, or with NUL bytes, are
+  (UTF-8 with or without BOM, UTF-16, else the `[text] fallback_encoding` charset; files over 32 MB, or with NUL bytes, are
   binary and only reported as differing). Text that differs only in line endings or a final newline gives no
   hunk but says so and exits 1 (unless `-w`/`-i`). Exit 0 identical, 1 different. A folder against a file is a
   usage error; `--format json|jsonl|csv` and `-c`, `-s`, `-x` ... describe folders. With `-c/--content` on two
@@ -470,9 +474,9 @@ Needs a JDK 25+ and Maven. The console backend is JNA with the Win32 API on Wind
 terminal on Linux.
 
 ```powershell
-mvn package                                  # fat jar: target\tuifileman-0.11.0.jar (runs the JUnit tests first)
+mvn package                                  # fat jar: target\tuifileman-0.12.0.jar (runs the JUnit tests first)
 mvn test                                     # tests only
-java -jar target\tuifileman-0.11.0.jar
+java -jar target\tuifileman-0.12.0.jar
 .\native\native.ps1 -Build                   # GraalVM native exe from the fat jar: target\dist\tuifileman.exe (single file)
 .\native\package.ps1                         # release zip + SHA-256 in target\release
 ```

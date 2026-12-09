@@ -1,6 +1,7 @@
 package org.ds.tuifileman.cli;
 
 import org.ds.tuifileman.cli.Console.Style;
+import org.ds.tuifileman.config.FallbackEncoding;
 import org.ds.tuifileman.fs.ArchivePaths;
 import org.ds.tuifileman.fs.Archives;
 import org.ds.tuifileman.fs.Glob;
@@ -21,9 +22,9 @@ import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
 /**
- * {@code tuifileman find FOLDER}: the file search of the file manager (Alt+F7 there), for scripts and terminals.
- * Read-only. stdout carries the matches in the chosen format (absolute paths) as they are found, stderr the
- * progress and the human summary; the exit code says whether anything matched.
+ * {@code tuifileman find FOLDER|ARCHIVE|FILE}: the file search of the file manager (Alt+F7 there), for scripts and
+ * terminals. Read-only. stdout carries the matches in the chosen format (absolute paths) as they are found, stderr
+ * the progress and the human summary; the exit code says whether anything matched.
  */
 final class FindCommand implements Cli.Command {
     private static final String COMMAND = "find";
@@ -59,6 +60,7 @@ final class FindCommand implements Cli.Command {
                 .option("match-case", (char) 0, false)
                 .option("regex", (char) 0, false)
                 .option("all-matches", (char) 0, false)
+                .option("fallback-encoding", (char) 0, true)
                 .option("limit", (char) 0, true)
                 .option("sort", (char) 0, false)
                 .option("format", 'f', true)
@@ -114,6 +116,13 @@ final class FindCommand implements Cli.Command {
                             + " at index " + e.getIndex());
                 }
             }
+            if (args.has("fallback-encoding")) {
+                try {
+                    FallbackEncoding.use(FallbackEncoding.parse(args.get("fallback-encoding", "")));
+                } catch (IllegalArgumentException e) {
+                    throw new Args.UsageException("--fallback-encoding: " + e.getMessage());
+                }
+            }
         } catch (Args.UsageException e) {
             return Cli.usageError(COMMAND, e.getMessage());
         }
@@ -122,11 +131,11 @@ final class FindCommand implements Cli.Command {
         try {
             Console.Out err = console.err();
             if (!Files.exists(root)) {
-                return fatal(err, "no such folder: " + Archives.display(root));
+                return fatal(err, "no such file or folder: " + Archives.display(root));
             }
             if (!Files.isDirectory(root) && !Files.isRegularFile(root)) {
-                err.println(err.style(Style.ERROR, "error:") + " find searches a folder or an archive; "
-                        + Archives.display(root) + " is neither");
+                err.println(err.style(Style.ERROR, "error:") + " find searches a folder, an archive or a file; "
+                        + Archives.display(root) + " is none of them");
                 return Exit.USAGE;
             }
             IgnoreMatcher ignore;
@@ -193,8 +202,8 @@ final class FindCommand implements Cli.Command {
         }
         if (search.error() != null) {
             if (Files.isRegularFile(query.root())) {
-                err.println(err.style(Style.ERROR, "error:") + " find searches a folder or an archive; "
-                        + Archives.display(query.root()) + " is neither");
+                err.println(err.style(Style.ERROR, "error:") + " " + Archives.display(query.root())
+                        + " looks like an archive but cannot be read as one");
                 return Exit.USAGE;
             }
             return fatal(err, search.error());
@@ -457,6 +466,8 @@ final class FindCommand implements Cli.Command {
             {"-T, --text TEXT", "only files that contain this text (binary files are skipped; case-insensitive unless --match-case)"},
             {"    --match-case", "--text is case sensitive"},
             {"    --regex", "--text is a Java regular expression, matched one line at a time (a match never spans lines)"},
+            {"    --fallback-encoding CS", "how bytes that are not UTF-8 are read: a single-byte charset such as windows-1250,"
+                + " or native (default: INI [text] fallback_encoding, else windows-1252)"},
             {"    --all-matches", "every matching line of a file, not only the first (text/csv: one line each; json/jsonl:"
                 + " a \"matches\" array per file, a \"files\" count and schema 2)"},
             {"-A, --archives", "also search inside zip, jar, war, ear, apk, aar, whl, nupkg and vsix files (an archive counts as a folder)"},
@@ -476,8 +487,9 @@ final class FindCommand implements Cli.Command {
             {"    --theme NAME", "dark, light, contrast, mc or onedark (default: from the INI file)"},
             {"-h, --help", "this help"},
         };
-        out.println(out.style(Style.TITLE, Cli.NAME + " find") + " FOLDER|ARCHIVE  "
-                + out.style(Style.MUTED, "find files by name and content (read-only)"));
+        out.println(out.style(Style.TITLE, Cli.NAME + " find") + " FOLDER|ARCHIVE|FILE  "
+                + out.style(Style.MUTED, "find files by name and content (read-only); a single FILE, also C:\\a.zip!/dir/file,"
+                + " is searched alone (-N still applies, -x, -g and --depth do not)"));
         out.println();
         out.println(out.style(Style.BOLD, "Options"));
         for (String[] option : options) {

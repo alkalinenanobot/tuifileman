@@ -7,8 +7,8 @@ import com.googlecode.lanterna.input.KeyStroke;
 import com.googlecode.lanterna.input.KeyType;
 import com.googlecode.lanterna.input.MouseAction;
 import com.googlecode.lanterna.screen.Screen;
-import org.ds.tuifileman.compare.TextCompare;
 import org.ds.tuifileman.config.Config;
+import org.ds.tuifileman.config.FallbackEncoding;
 import org.ds.tuifileman.edit.SystemClipboard;
 import org.ds.tuifileman.model.FileEntry;
 import org.ds.tuifileman.syntax.Highlighter;
@@ -41,6 +41,12 @@ import java.util.function.Predicate;
 public final class FileView implements Closeable {
     private static final long FAR_LINE_COUNT = 1L << 30;
     private static final int SNIFF_BYTES = 64 * 1024;
+    /**
+     * A file whose start is ASCII or UTF-8 is checked this far: the viewer, its search and the colouring map bytes to
+     * characters, so one charset holds for the whole file (UTF-8, or the single-byte fallback when a later byte is
+     * not UTF-8, such as a windows-1252 {@code µ} after a long ASCII header).
+     */
+    private static final long UTF8_CHECK_BYTES = 16L * 1024 * 1024;
     private static final long MAX_CONVERT_BYTES = 64L * 1024 * 1024;
     private static final int MAX_COPY = 16 * 1024 * 1024;
 
@@ -226,7 +232,7 @@ public final class FileView implements Closeable {
         } else {
             try {
                 TextOut.Result rendered = RichText.render(kind, Files.readAllBytes(path),
-                        TextCompare.fallbackCharset());
+                        FallbackEncoding.get());
                 if (rendered.isEmpty()) {
                     problem = "the document has no text";
                 } else {
@@ -307,12 +313,11 @@ public final class FileView implements Closeable {
             if (head.length >= 3 && head[0] == (byte) 0xEF && head[1] == (byte) 0xBB && head[2] == (byte) 0xBF) {
                 dataStart = 3;
                 name = "UTF-8 BOM";
-            } else if (isAscii(head)) {
-                name = "ASCII";
-            } else if (isUtf8(head, size == head.length)) {
-                name = "UTF-8";
+            } else if ((isAscii(head) || isUtf8(head, size == head.length))
+                    && (size == head.length || isUtf8(path, UTF8_CHECK_BYTES))) {
+                name = isAscii(head) ? "ASCII" : "UTF-8";
             } else {
-                charset = TextCompare.fallbackCharset();
+                charset = FallbackEncoding.get();
                 name = charset.displayName();
             }
             return new FileView(screen, theme, path, size, file, file, charset, dataStart, name, true, false, !binary);
@@ -349,6 +354,31 @@ public final class FileView implements Closeable {
                 .onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT);
         return !decoder.decode(ByteBuffer.wrap(head), CharBuffer.allocate(head.length + 1), complete).isError();
+    }
+
+    /** Whether the file is valid UTF-8 up to {@code limit} bytes (a character cut by the limit is fine). */
+    private static boolean isUtf8(Path path, long limit) throws IOException {
+        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT);
+        ByteBuffer bytes = ByteBuffer.allocate(SNIFF_BYTES);
+        CharBuffer chars = CharBuffer.allocate(SNIFF_BYTES); // UTF-8 never has more characters than bytes
+        try (InputStream in = Files.newInputStream(path)) {
+            for (long left = limit; left > 0; ) {
+                int read = in.read(bytes.array(), bytes.position(), (int) Math.min(bytes.remaining(), left));
+                if (read < 0) {
+                    bytes.flip();
+                    return !decoder.decode(bytes, chars.clear(), true).isError();
+                }
+                left -= read;
+                bytes.position(bytes.position() + read).flip();
+                if (decoder.decode(bytes, chars.clear(), false).isError()) {
+                    return false;
+                }
+                bytes.compact();
+            }
+        }
+        return true;
     }
 
     @Override

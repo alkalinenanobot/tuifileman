@@ -62,11 +62,14 @@ Booleans accept `true`/`false`, `yes`/`no`, `on`/`off`, `1`/`0`.
 | `highlight` | `true` | Colour source files in the editor by file extension (the languages of the viewer's `highlight`); the colours follow every edit, undo and redo. |
 | **`[sync]`** | | |
 | `time_tolerance` | `2s` | Two files whose modified times differ by at most this count as having the same time: directory sync (`Ctrl+F9`), copy/move "overwrite older" and the `diff`/`sync`/`copy`/`move` commands (`--time-tolerance` overrides it there). A whole number with a unit `s`, `m` or `h` (`2s`, `90s`, `5m`, `1h`; without a unit it is seconds); `0` means the times must be exactly equal. |
+| **`[text]`** | | |
+| `fallback_encoding` | `windows-1252` | The single-byte charset for bytes that are not UTF-8. Find (`Alt+F7`, `find`) reads a file whose start is ASCII or UTF-8 as UTF-8 and only the bytes that are not valid UTF-8 in this charset (a windows-1252 `µ` after a long ASCII header, or both encodings mixed), and a file whose start is not UTF-8 wholly in it; the viewer, the editor and file compare use it for a whole file that is not UTF-8 (the viewer checks the first 16 MB). Any charset name with one byte per character that keeps ASCII (`windows-1250`, `ISO-8859-2`, `KOI8-R` ...), or `native`: the system code page when it is a single-byte one, else `windows-1252`. Not the system code page by default, as that is UTF-8 on Linux and macOS and the same file should read the same on every machine. `find --fallback-encoding` overrides it. |
 
 ## Not in the ini file
 
 Command-line options override the file for that run: `--theme`, `--color auto|always|never`,
-`--progress auto|bar|lines|json|none`, `--time-tolerance`, `-t/--threads`. `tuifileman <command> --help` lists all
+`--progress auto|bar|lines|json|none`, `--time-tolerance`, `--fallback-encoding` (`find`), `-t/--threads`.
+`tuifileman <command> --help` lists all
 options of a command.
 
 | Where | Name | Effect |

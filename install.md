@@ -11,8 +11,8 @@ scriptable command line:
 
 - `diff`: compare two folders, or two files as a unified diff. `sync`: merge or mirror two folders, with reviewable plans.
 - `copy`, `move`, `delete`: parallel, with progress and per-file conflict handling.
-- `rename`: multi-rename with masks, counter, search/replace and undo. `find`: search names and content,
-  also inside archives, with excludes and `.gitignore` support. `cat`: files to stdout. A file inside an archive is
+- `rename`: multi-rename with masks, counter, search/replace and undo. `find`: search names and content of a folder,
+  an archive or a single file (grep one file), also inside archives, with excludes and `.gitignore` support. `cat`: files to stdout. A file inside an archive is
   named `ARCHIVE!/path` in `find`, `cat`, `diff` and as a `copy` source.
 
 Every command has a dry run (`-n`), machine-readable output (`-f json` or `jsonl`, `--format csv`) and fixed exit

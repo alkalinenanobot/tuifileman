@@ -1,5 +1,6 @@
 package org.ds.tuifileman.compare;
 
+import org.ds.tuifileman.config.FallbackEncoding;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
@@ -239,20 +240,12 @@ public final class TextCompare {
                         .decode(ByteBuffer.wrap(bytes)).toString();
                 encoding = "UTF-8";
             } catch (CharacterCodingException e) {
-                Charset fallback = fallbackCharset();
+                Charset fallback = FallbackEncoding.get();
                 text = new String(bytes, fallback);
                 encoding = fallback.displayName();
             }
         }
         return new Decoded(splitLines(text), encoding);
-    }
-
-    public static Charset fallbackCharset() {
-        try {
-            return Charset.forName(System.getProperty("native.encoding", "windows-1252"));
-        } catch (RuntimeException e) {
-            return StandardCharsets.ISO_8859_1;
-        }
     }
 
     static String[] splitLines(String text) {

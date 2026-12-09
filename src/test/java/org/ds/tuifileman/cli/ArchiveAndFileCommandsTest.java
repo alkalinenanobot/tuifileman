@@ -90,9 +90,9 @@ class ArchiveAndFileCommandsTest {
     }
 
     @Test
-    void findOnAFileThatIsNoArchiveIsStillAUsageError() throws Exception {
-        Path text = Cmd.file(dir, "a.txt", "plain");
-        Cmd.Result result = Cmd.run("find", "-q", text.toString());
+    void findOnABrokenArchiveIsStillAUsageError() throws Exception {
+        Path broken = Cmd.file(dir, "broken.zip", "plain");
+        Cmd.Result result = Cmd.run("find", "-q", broken.toString());
         assertEquals(2, result.exit());
         assertFalse(result.err().isEmpty());
     }

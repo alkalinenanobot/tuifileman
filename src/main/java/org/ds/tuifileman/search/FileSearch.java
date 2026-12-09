@@ -1,5 +1,6 @@
 package org.ds.tuifileman.search;
 
+import org.ds.tuifileman.config.FallbackEncoding;
 import org.ds.tuifileman.fs.Archives;
 import org.ds.tuifileman.fs.Entries;
 import org.ds.tuifileman.fs.Glob;
@@ -71,7 +72,9 @@ public final class FileSearch {
      * What to look for.
      *
      * @param root folder to search, or an archive file or a folder inside an archive (hits are then reported like
-     *     those of {@code inArchives}); an archive found below a folder is searched only with {@code inArchives}
+     *     those of {@code inArchives}); an archive found below a folder is searched only with {@code inArchives}.
+     *     Any other file, on disk or inside an archive, is searched alone (the name patterns still apply, the
+     *     exclusions, ignore rules and depth do not)
      * @param names wildcard patterns separated by a comma or semicolon; a pattern without {@code *} or
      *     {@code ?} matches names that contain it; empty matches every name
      * @param inArchives also look into zip-like archives (an archive counts as a folder)
@@ -142,6 +145,12 @@ public final class FileSearch {
     private final QuickText quickText;
     /** Null unless the text is a single line of BMP characters: then it can be searched as bytes, see {@link ByteQuick}. */
     private final ByteQuick byteQuick;
+    /** Null unless {@link #byteQuick} is set and the text is not ASCII: its bytes in the {@link #fallback} charset. */
+    private final ByteQuick fallbackQuick;
+    /** The single-byte charset of the bytes that are not UTF-8 ({@link FallbackEncoding}). */
+    private final Charset fallback;
+    /** The characters of the bytes 0x80..0xFF in {@link #fallback}, for {@link LenientUtf8Reader}. */
+    private final char[] fallbackHigh;
     private final Queue<Hit> hits = new ConcurrentLinkedQueue<>();
     private final AtomicLong examined = new AtomicLong();
     private final AtomicInteger found = new AtomicInteger();
@@ -168,7 +177,11 @@ public final class FileSearch {
         this.quickText = query.text().isEmpty() || query.regex()
                 || query.text().chars().anyMatch(c -> Character.isSurrogate((char) c))
                 ? null : new QuickText(query.text(), query.matchCase());
-        this.byteQuick = query.regex() ? null : ByteQuick.of(query.text(), query.matchCase());
+        this.fallback = FallbackEncoding.get();
+        this.fallbackHigh = LenientUtf8Reader.table(fallback);
+        this.byteQuick = query.regex() ? null : ByteQuick.of(query.text(), query.matchCase(), StandardCharsets.UTF_8);
+        this.fallbackQuick = byteQuick == null || byteQuick.ascii ? null
+                : ByteQuick.of(query.text(), query.matchCase(), fallback);
     }
 
     /** Whether a file name matches any of the patterns of the list; see {@link Query#names}. */
@@ -268,6 +281,17 @@ public final class FileSearch {
             Path start;
             String archive;
             if (Files.isRegularFile(root)) {
+                byte[] head;
+                try (InputStream in = Files.newInputStream(root)) {
+                    head = in.readNBytes(4);
+                } catch (IOException e) {
+                    unreadable(root, e);
+                    return;
+                }
+                if (!isArchive(root, head)) {
+                    searchFile(root);
+                    return;
+                }
                 try {
                     opened = Archives.open(root);
                 } catch (IOException | RuntimeException e) {
@@ -351,7 +375,7 @@ public final class FileSearch {
                         return;
                     }
                     if (nameMatches) {
-                        fileMatched(path, attrs, folderText, name, subs);
+                        fileMatched(path, attrs, archive, folderText, name, subs);
                     }
                     if (query.inArchives() && archive == null && attrs.isRegularFile() && depth < query.maxDepth()
                             && isArchiveName(name)) {
@@ -368,28 +392,52 @@ public final class FileSearch {
                 sub.join();
             }
         }
+    }
 
-        private void fileMatched(Path path, BasicFileAttributes attrs, String folderText, String name,
-                                 List<ForkJoinTask<Void>> subs) {
-            long modified = attrs.lastModifiedTime().toMillis();
-            if (textPattern == null) {
-                report(new Hit(archive, folderText, name, false, attrs.size(), modified, List.of()));
-            } else if (attrs.isRegularFile() && attrs.size() > 0) {
-                Runnable read = () -> {
-                    if (cancelled) {
-                        return; // queued before the search was stopped
-                    }
-                    List<Match> matches = findText(path);
-                    if (!matches.isEmpty()) {
-                        report(new Hit(archive, folderText, name, false, attrs.size(), modified, matches));
-                    }
-                };
-                if (archive == null && attrs.size() >= FORK_BYTES) {
-                    // a big file is read while the other threads go on with the folders, not in the middle of this listing
-                    subs.add(ForkJoinTask.adapt(read, (Void) null).fork());
-                } else {
-                    read.run();
+    /** A single file as the root: searched whatever {@code -x}, the ignore rules and the depth say. */
+    private void searchFile(Path file) {
+        BasicFileAttributes attrs;
+        try {
+            attrs = Files.readAttributes(file, BasicFileAttributes.class);
+        } catch (IOException e) {
+            unreadable(file, e);
+            return;
+        }
+        examined.incrementAndGet();
+        current = file.toString();
+        String name = String.valueOf(file.getFileName());
+        if (!nameFilter.test(name)) {
+            return;
+        }
+        String archive = Archives.isVirtual(file) ? Archives.display(Archives.origin(file)) : null;
+        Path parent = file.getParent();
+        fileMatched(file, attrs, archive, parent == null ? "" : parent.toString(), name, null);
+    }
+
+    /**
+     * A file whose name matches: reported, or with a text searched. {@code subs} takes the search of a big file as a
+     * task of its own; null searches it at once.
+     */
+    private void fileMatched(Path path, BasicFileAttributes attrs, String archive, String folderText, String name,
+                             List<ForkJoinTask<Void>> subs) {
+        long modified = attrs.lastModifiedTime().toMillis();
+        if (textPattern == null) {
+            report(new Hit(archive, folderText, name, false, attrs.size(), modified, List.of()));
+        } else if (attrs.isRegularFile() && attrs.size() > 0) {
+            Runnable read = () -> {
+                if (cancelled) {
+                    return; // queued before the search was stopped
                 }
+                List<Match> matches = findText(path);
+                if (!matches.isEmpty()) {
+                    report(new Hit(archive, folderText, name, false, attrs.size(), modified, matches));
+                }
+            };
+            if (subs != null && archive == null && attrs.size() >= FORK_BYTES) {
+                // a big file is read while the other threads go on with the folders, not in the middle of this listing
+                subs.add(ForkJoinTask.adapt(read, (Void) null).fork());
+            } else {
+                read.run();
             }
         }
     }
@@ -448,6 +496,13 @@ public final class FileSearch {
         return dot >= 0 && ARCHIVE_EXTENSIONS.contains(name.substring(dot + 1).toLowerCase(Locale.ROOT));
     }
 
+    /** A zip-like archive by its name or by its first bytes (a docx, an odt, a renamed jar ...). */
+    private static boolean isArchive(Path file, byte[] head) {
+        return isArchiveName(String.valueOf(file.getFileName()))
+                || head.length == 4 && head[0] == 'P' && head[1] == 'K'
+                && (head[2] == 3 && head[3] == 4 || head[2] == 5 && head[3] == 6);
+    }
+
     // ---- text search ----
 
     /** The matching lines (see {@link Query#allMatches}); empty for none and for binary or unreadable files. */
@@ -461,9 +516,16 @@ public final class FileSearch {
             }
             // Most files do not contain the text at all, and a pass that only asks "is it there" is far faster than
             // the line by line pass below, which is only needed for the line number and the snippet.
-            if (byteQuick != null && (byteQuick.ascii && charset != StandardCharsets.UTF_16
-                    || charset == StandardCharsets.UTF_8)) {
-                long at = byteQuick.indexOf(new SequenceInputStream(new ByteArrayInputStream(head), in), this);
+            ByteQuick scan = byteQuick == null || charset == StandardCharsets.UTF_16 ? null
+                    : byteQuick.ascii || charset == StandardCharsets.UTF_8 ? byteQuick : fallbackQuick;
+            if (scan != null) {
+                long at = scan.indexOf(new SequenceInputStream(new ByteArrayInputStream(head), in), this);
+                if (at < 0 && scan == byteQuick && fallbackQuick != null) {
+                    // UTF-8 may have bytes of the fallback charset mixed in: the text can be there in that form
+                    try (InputStream again = Files.newInputStream(file)) {
+                        at = fallbackQuick.indexOf(again, this);
+                    }
+                }
                 if (at < 0) {
                     return List.of();
                 }
@@ -540,7 +602,8 @@ public final class FileSearch {
             if (end >= LINE_CAP) {
                 return null;
             }
-            StringBuilder text = new StringBuilder(new String(buf, 0, end, charset));
+            StringBuilder text = new StringBuilder(charset == StandardCharsets.UTF_8
+                    ? LenientUtf8Reader.decode(buf, end, fallbackHigh) : new String(buf, 0, end, charset));
             return matchLine(textPattern.matcher(""), text, line);
         } catch (IOException | RuntimeException e) {
             return null;
@@ -550,24 +613,25 @@ public final class FileSearch {
     /**
      * Search for the text in the bytes of the file: a Horspool scan that skips ahead by the length of the text and
      * never decodes, as fast as the disk cache can deliver. Every character of the text becomes the bytes of its
-     * upper and lower case forms, so a match is a row of byte sets. A plain ASCII text is the same bytes in UTF-8
-     * and in the single byte charsets; any other text is looked for as UTF-8 only. A case form that is longer or
-     * shorter in UTF-8 than the typed letter (the Kelvin sign for k, the dotless i) is left out, which the regular
-     * expression of the line pass would still match; a word that the quick pass lets through but the line pass
-     * rejects costs a full read of that file, so the sets are kept exact for everything but such oddities.
+     * upper and lower case forms in one charset, so a match is a row of byte sets. A plain ASCII text is the same
+     * bytes in UTF-8 and in the fallback charset; any other text has one scan for its UTF-8 form and one for its
+     * fallback form. A case form that is longer or shorter than the typed letter (the Kelvin sign for k, the dotless
+     * i) or that the charset does not have is left out, which the regular expression of the line pass would still
+     * match; a word that the quick pass lets through but the line pass rejects costs a full read of that file, so the
+     * sets are kept exact for everything but such oddities.
      */
     private static final class ByteQuick {
         private static final ThreadLocal<byte[]> BUFFERS = ThreadLocal.withInitial(() -> new byte[BYTE_CHUNK + 4096]);
         private static final int MAX_BYTES = 2048;
 
-        /** The text is ASCII: the scan is valid for the single byte charsets as well. */
+        /** The text is ASCII: the scan is valid for UTF-8 and the fallback charset alike. */
         final boolean ascii;
         private final boolean[][] positions;
         private final int[] shift = new int[256];
 
-        private ByteQuick(String text, boolean matchCase, boolean ascii) {
+        private ByteQuick(String text, boolean matchCase, boolean ascii, Charset charset) {
             this.ascii = ascii;
-            java.util.Map<Character, boolean[][]> forms = forms(text, matchCase);
+            java.util.Map<Character, boolean[][]> forms = forms(text, matchCase, charset.newEncoder());
             List<boolean[]> rows = new ArrayList<>();
             for (char c : text.toCharArray()) {
                 rows.addAll(java.util.Arrays.asList(forms.get(c)));
@@ -585,10 +649,13 @@ public final class FileSearch {
         }
 
         /**
-         * For every character of the text one byte set per UTF-8 byte of it: the bytes of its case forms that are as
-         * long as the character. The case forms of all characters are collected in one pass over the BMP.
+         * For every character of the text one byte set per byte of it in the charset: the bytes of its case forms
+         * that are as long as the character. The case forms of all characters are collected in one pass over the
+         * BMP. A character the charset does not have is one byte with an empty set (unless a case form fills it), so
+         * the scan never matches: the text cannot be there in that charset.
          */
-        private static java.util.Map<Character, boolean[][]> forms(String text, boolean matchCase) {
+        private static java.util.Map<Character, boolean[][]> forms(String text, boolean matchCase,
+                                                                   java.nio.charset.CharsetEncoder encoder) {
             java.util.Map<Character, boolean[][]> sets = new java.util.HashMap<>();
             java.util.Map<Character, List<boolean[][]>> byFold = new java.util.HashMap<>();
             boolean[] wanted = new boolean[Character.MAX_VALUE + 1];
@@ -596,12 +663,13 @@ public final class FileSearch {
                 if (sets.containsKey(c)) {
                     continue;
                 }
-                boolean[][] set = new boolean[String.valueOf(c).getBytes(StandardCharsets.UTF_8).length][256];
+                byte[] bytes = encode(c, encoder);
+                boolean[][] set = new boolean[bytes == null ? 1 : bytes.length][256];
                 sets.put(c, set);
-                addForm(set, c);
+                addForm(set, c, encoder);
                 if (!matchCase) {
                     char folded = QuickText.fold(c);
-                    addForm(set, folded);
+                    addForm(set, folded, encoder);
                     byFold.computeIfAbsent(folded, f -> new ArrayList<>()).add(set);
                     wanted[folded] = true;
                 }
@@ -612,7 +680,7 @@ public final class FileSearch {
                     char folded = QuickText.fold(form);
                     if (wanted[folded]) {
                         for (boolean[][] set : byFold.get(folded)) {
-                            addForm(set, form);
+                            addForm(set, form, encoder);
                         }
                     }
                 }
@@ -620,13 +688,18 @@ public final class FileSearch {
             return sets;
         }
 
-        /** Adds the UTF-8 bytes of {@code form} when it is as long as the character of {@code set}. */
-        private static void addForm(boolean[][] set, char form) {
-            if (Character.isSurrogate(form)) {
-                return;
+        /** The bytes of {@code c} in the encoder's charset, or null when it does not have the character. */
+        private static byte[] encode(char c, java.nio.charset.CharsetEncoder encoder) {
+            if (Character.isSurrogate(c) || !encoder.canEncode(c)) {
+                return null;
             }
-            byte[] bytes = String.valueOf(form).getBytes(StandardCharsets.UTF_8);
-            if (bytes.length == set.length) {
+            return String.valueOf(c).getBytes(encoder.charset());
+        }
+
+        /** Adds the bytes of {@code form} when it is as long as the character of {@code set}. */
+        private static void addForm(boolean[][] set, char form, java.nio.charset.CharsetEncoder encoder) {
+            byte[] bytes = encode(form, encoder);
+            if (bytes != null && bytes.length == set.length) {
                 for (int k = 0; k < bytes.length; k++) {
                     set[k][bytes[k] & 0xFF] = true;
                 }
@@ -634,12 +707,12 @@ public final class FileSearch {
         }
 
         /** Null when the text cannot be searched this way (empty, several lines, characters beyond the BMP, too long). */
-        static ByteQuick of(String text, boolean matchCase) {
+        static ByteQuick of(String text, boolean matchCase, Charset charset) {
             if (text.isEmpty() || text.indexOf('\n') >= 0 || text.chars().anyMatch(c -> Character.isSurrogate((char) c))
                     || text.getBytes(StandardCharsets.UTF_8).length > MAX_BYTES) {
                 return null;
             }
-            return new ByteQuick(text, matchCase, text.chars().allMatch(c -> c < 128));
+            return new ByteQuick(text, matchCase, text.chars().allMatch(c -> c < 128), charset);
         }
 
         static byte[] buffer() {
@@ -693,7 +766,11 @@ public final class FileSearch {
         }
     }
 
-    private static Reader textReader(InputStream in, Charset charset) {
+    /** UTF-8 is read leniently: a byte that is not part of valid UTF-8 is a character of the fallback charset. */
+    private Reader textReader(InputStream in, Charset charset) {
+        if (charset == StandardCharsets.UTF_8) {
+            return new LenientUtf8Reader(in, fallbackHigh);
+        }
         CharsetDecoder decoder = charset.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPLACE).onUnmappableCharacter(CodingErrorAction.REPLACE);
         return new InputStreamReader(in, decoder);
@@ -701,7 +778,7 @@ public final class FileSearch {
 
     /**
      * The quick pass: whether the text occurs anywhere in the characters of {@code reader}, matches spanning
-     * lines included, so it can say yes where {@link #firstMatch} says no but never the other way round.
+     * lines included, so it can say yes where {@link #matchingLines} says no but never the other way round.
      */
     private boolean mayContain(Reader reader) throws IOException {
         try (reader) {
@@ -844,10 +921,12 @@ public final class FileSearch {
     }
 
     /**
-     * The charset to read a file as text, or null for binary data. A NUL byte means binary unless the file starts
-     * with a UTF-16 byte order mark; bytes that are not valid UTF-8 are read as Windows-1252.
+     * How to read a file as text, or null for binary data. A NUL byte means binary unless the file starts with a
+     * UTF-16 byte order mark. A start that is ASCII or valid UTF-8 gives UTF-8, read by {@link LenientUtf8Reader}:
+     * ASCII proves nothing, and the bytes of the fallback charset that may come later are read as such. A start that
+     * is not valid UTF-8 gives the fallback charset for the whole file.
      */
-    static Charset textCharset(byte[] head) {
+    private Charset textCharset(byte[] head) {
         if (head.length >= 2 && (head[0] == (byte) 0xFE && head[1] == (byte) 0xFF
                 || head[0] == (byte) 0xFF && head[1] == (byte) 0xFE)) {
             return StandardCharsets.UTF_16;
@@ -861,9 +940,6 @@ public final class FileSearch {
                 .onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT);
         // endOfInput is false: a character cut off by the end of the sample is not an error.
         boolean utf8 = !strict.decode(ByteBuffer.wrap(head), CharBuffer.allocate(head.length + 1), false).isError();
-        if (utf8) {
-            return StandardCharsets.UTF_8;
-        }
-        return Charset.isSupported("windows-1252") ? Charset.forName("windows-1252") : StandardCharsets.ISO_8859_1;
+        return utf8 ? StandardCharsets.UTF_8 : fallback;
     }
 }

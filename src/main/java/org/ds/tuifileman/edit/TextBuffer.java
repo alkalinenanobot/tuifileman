@@ -1,6 +1,6 @@
 package org.ds.tuifileman.edit;
 
-import org.ds.tuifileman.compare.TextCompare;
+import org.ds.tuifileman.config.FallbackEncoding;
 import org.ds.tuifileman.fs.AtomicFile;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -119,7 +119,7 @@ public final class TextBuffer {
             text = charset.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
                     .onUnmappableCharacter(CodingErrorAction.REPORT).decode(bytes).toString();
         } catch (CharacterCodingException e) {
-            charset = TextCompare.fallbackCharset();
+            charset = FallbackEncoding.get();
             bom = false;
             text = new String(data, offset, data.length - offset, charset);
         }

@@ -141,8 +141,12 @@ class FileSearchScopeTest {
     }
 
     @Test
-    void aFileThatIsNoArchiveAsRootIsAnError() throws Exception {
+    void aBrokenArchiveAsRootIsAnErrorAndAnyOtherFileIsSearchedAlone() throws Exception {
+        Path broken = Files.writeString(root.resolve("broken.zip"), "not a zip");
+        assertNotNull(run(query(broken, "*", false, "", p -> false, IgnoreMatcher.NONE)).error());
         Path text = Files.writeString(root.resolve("t.txt"), "plain");
-        assertNotNull(run(query(text, "*", false, "", p -> false, IgnoreMatcher.NONE)).error());
+        FileSearch alone = run(query(text, "*", false, "plain", p -> true, IgnoreMatcher.NONE));
+        assertEquals(null, alone.error());
+        assertEquals(text.toString(), alone.poll().path(), "a file named as the root is not excluded");
     }
 }
