@@ -179,7 +179,9 @@ public final class FileSearch {
                 ? null : new QuickText(query.text(), query.matchCase());
         this.fallback = FallbackEncoding.get();
         this.fallbackHigh = LenientUtf8Reader.table(fallback);
-        this.byteQuick = query.regex() ? null : ByteQuick.of(query.text(), query.matchCase(), StandardCharsets.UTF_8);
+        // a file read as UTF-8 may have bytes of the fallback charset mixed in: one scan looks for both forms
+        this.byteQuick = query.regex() ? null
+                : ByteQuick.of(query.text(), query.matchCase(), StandardCharsets.UTF_8, fallback);
         this.fallbackQuick = byteQuick == null || byteQuick.ascii ? null
                 : ByteQuick.of(query.text(), query.matchCase(), fallback);
     }
@@ -520,12 +522,6 @@ public final class FileSearch {
                     : byteQuick.ascii || charset == StandardCharsets.UTF_8 ? byteQuick : fallbackQuick;
             if (scan != null) {
                 long at = scan.indexOf(new SequenceInputStream(new ByteArrayInputStream(head), in), this);
-                if (at < 0 && scan == byteQuick && fallbackQuick != null) {
-                    // UTF-8 may have bytes of the fallback charset mixed in: the text can be there in that form
-                    try (InputStream again = Files.newInputStream(file)) {
-                        at = fallbackQuick.indexOf(again, this);
-                    }
-                }
                 if (at < 0) {
                     return List.of();
                 }
@@ -613,36 +609,51 @@ public final class FileSearch {
     /**
      * Search for the text in the bytes of the file: a Horspool scan that skips ahead by the length of the text and
      * never decodes, as fast as the disk cache can deliver. Every character of the text becomes the bytes of its
-     * upper and lower case forms in one charset, so a match is a row of byte sets. A plain ASCII text is the same
-     * bytes in UTF-8 and in the fallback charset; any other text has one scan for its UTF-8 form and one for its
-     * fallback form. A case form that is longer or shorter than the typed letter (the Kelvin sign for k, the dotless
-     * i) or that the charset does not have is left out, which the regular expression of the line pass would still
-     * match; a word that the quick pass lets through but the line pass rejects costs a full read of that file, so the
-     * sets are kept exact for everything but such oddities.
+     * upper and lower case forms in a charset, so a form is a row of byte sets. A plain ASCII text is the same bytes in
+     * UTF-8 and in the fallback charset; any other text can have a form per charset, all looked for in one pass (a set
+     * Horspool that skips by the shortest form). A case form that is longer or shorter than the typed letter (the
+     * Kelvin sign for k, the dotless i) or that the charset does not have is left out, which the regular expression of
+     * the line pass would still match; a word that the quick pass lets through but the line pass rejects costs a full
+     * read of that file, so the sets are kept exact for everything but such oddities.
      */
     private static final class ByteQuick {
         private static final ThreadLocal<byte[]> BUFFERS = ThreadLocal.withInitial(() -> new byte[BYTE_CHUNK + 4096]);
         private static final int MAX_BYTES = 2048;
 
-        /** The text is ASCII: the scan is valid for UTF-8 and the fallback charset alike. */
+        /** The text is ASCII: one form, valid for UTF-8 and the fallback charset alike. */
         final boolean ascii;
-        private final boolean[][] positions;
+        /** The forms looked for: per form one byte set per byte. */
+        private final boolean[][][] patterns;
+        private final int shortest;
+        private final int longest;
         private final int[] shift = new int[256];
 
-        private ByteQuick(String text, boolean matchCase, boolean ascii, Charset charset) {
+        private ByteQuick(String text, boolean matchCase, boolean ascii, Charset[] charsets) {
             this.ascii = ascii;
-            java.util.Map<Character, boolean[][]> forms = forms(text, matchCase, charset.newEncoder());
-            List<boolean[]> rows = new ArrayList<>();
-            for (char c : text.toCharArray()) {
-                rows.addAll(java.util.Arrays.asList(forms.get(c)));
+            patterns = new boolean[ascii ? 1 : charsets.length][][];
+            int lo = Integer.MAX_VALUE;
+            int hi = 0;
+            for (int k = 0; k < patterns.length; k++) {
+                java.util.Map<Character, boolean[][]> forms = forms(text, matchCase, charsets[k].newEncoder());
+                List<boolean[]> rows = new ArrayList<>();
+                for (char c : text.toCharArray()) {
+                    rows.addAll(java.util.Arrays.asList(forms.get(c)));
+                }
+                patterns[k] = rows.toArray(new boolean[0][]);
+                lo = Math.min(lo, patterns[k].length);
+                hi = Math.max(hi, patterns[k].length);
             }
-            positions = rows.toArray(new boolean[0][]);
-            int n = positions.length;
-            java.util.Arrays.fill(shift, n);
-            for (int j = 0; j < n - 1; j++) {
-                for (int b = 0; b < 256; b++) {
-                    if (positions[j][b]) {
-                        shift[b] = n - 1 - j;
+            shortest = lo;
+            longest = hi;
+            // a byte at the end of the window may be the j-th of the last `shortest` bytes of any form
+            java.util.Arrays.fill(shift, shortest);
+            for (boolean[][] pattern : patterns) {
+                for (int j = 0; j < shortest - 1; j++) {
+                    boolean[] row = pattern[pattern.length - shortest + j];
+                    for (int b = 0; b < 256; b++) {
+                        if (row[b]) {
+                            shift[b] = Math.min(shift[b], shortest - 1 - j);
+                        }
                     }
                 }
             }
@@ -706,58 +717,65 @@ public final class FileSearch {
             }
         }
 
-        /** Null when the text cannot be searched this way (empty, several lines, characters beyond the BMP, too long). */
-        static ByteQuick of(String text, boolean matchCase, Charset charset) {
+        /**
+         * The text in one form per charset (one form for an ASCII text), or null when it cannot be searched this way
+         * (empty, several lines, characters beyond the BMP, too long).
+         */
+        static ByteQuick of(String text, boolean matchCase, Charset... charsets) {
             if (text.isEmpty() || text.indexOf('\n') >= 0 || text.chars().anyMatch(c -> Character.isSurrogate((char) c))
                     || text.getBytes(StandardCharsets.UTF_8).length > MAX_BYTES) {
                 return null;
             }
-            return new ByteQuick(text, matchCase, text.chars().allMatch(c -> c < 128), charset);
+            return new ByteQuick(text, matchCase, text.chars().allMatch(c -> c < 128), charsets);
         }
 
         static byte[] buffer() {
             return BUFFERS.get();
         }
 
-        /** Offset of the first occurrence in the stream, or -1 (also when the search is cancelled). */
+        /** Offset of the first occurrence of any form in the stream, or -1 (also when the search is cancelled). */
         long indexOf(InputStream in, FileSearch search) throws IOException {
             byte[] buf = BUFFERS.get();
-            int n = positions.length;
             int have = 0;
+            int from = shortest - 1;
             long base = 0;
             while (true) {
-                int read = in.read(buf, have, BYTE_CHUNK + n - have);
+                int read = in.read(buf, have, BYTE_CHUNK + longest - have);
                 if (read < 0 || search.cancelled) {
                     return -1;
                 }
                 have += read;
-                int at = indexIn(buf, have);
+                int at = indexIn(buf, from, have);
                 if (at >= 0) {
                     return base + at;
                 }
-                int keep = Math.min(have, n - 1);
+                // the kept bytes were looked at as match ends already: go on with the first new byte
+                int keep = Math.min(have, longest - 1);
                 System.arraycopy(buf, have - keep, buf, 0, keep);
                 base += have - keep;
                 have = keep;
+                from = keep;
             }
         }
 
-        private int indexIn(byte[] buf, int length) {
-            boolean[][] positions = this.positions;
+        /** Start of the first match ending at {@code from} or later, or -1. */
+        private int indexIn(byte[] buf, int from, int length) {
+            boolean[][][] patterns = this.patterns;
             int[] shift = this.shift;
-            int last = positions.length - 1;
-            boolean[] lastSet = positions[last];
-            for (int i = last; i < length; ) {
+            for (int i = from; i < length; ) {
                 int c = buf[i] & 0xFF;
-                if (lastSet[c]) {
-                    int j = last - 1;
-                    int k = i - 1;
-                    while (j >= 0 && positions[j][buf[k] & 0xFF]) {
-                        j--;
-                        k--;
-                    }
-                    if (j < 0) {
-                        return k + 1;
+                for (boolean[][] pattern : patterns) {
+                    int last = pattern.length - 1;
+                    if (pattern[last][c] && i >= last) {
+                        int j = last - 1;
+                        int k = i - 1;
+                        while (j >= 0 && pattern[j][buf[k] & 0xFF]) {
+                            j--;
+                            k--;
+                        }
+                        if (j < 0) {
+                            return k + 1;
+                        }
                     }
                 }
                 i += shift[c];

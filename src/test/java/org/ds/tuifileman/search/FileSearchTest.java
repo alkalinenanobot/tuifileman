@@ -206,6 +206,32 @@ class FileSearchTest {
     }
 
     @Test
+    void bothFormsOfANonAsciiTextAreFoundAcrossTheReadBlocks() throws Exception {
+        // One scan looks for the UTF-8 form (12 bytes) and the windows-1252 form (10 bytes) together; it keeps the
+        // last 11 bytes of a read. Put each form across the end of each of the first two reads.
+        String needle = "gr\u00fc\u00dfneedle";
+        int[] boundaries = {8192, 8192 + (1 << 20) + 1};
+        for (int boundary : boundaries) {
+            for (Charset charset : List.of(StandardCharsets.UTF_8, CP1252)) {
+                StringBuilder filler = new StringBuilder();
+                for (int line = 1; filler.length() < boundary - 5; line++) {
+                    filler.append("filler line ").append(line).append('\n');
+                }
+                filler.setLength(boundary - 5); // 5 bytes of the text before the boundary
+                Path dir = Files.createDirectories(root.resolve("b" + boundary + charset.name()));
+                write(dir.resolve("big.txt"), filler.toString().getBytes(StandardCharsets.US_ASCII),
+                        (needle + " after\r\nnext line\r\n").getBytes(charset));
+
+                last = new FileSearch(new Query(dir, "*", false, "GR\u00dc\u00dfNEEDLE", false, FileSearch.UNLIMITED));
+                last.run();
+                Hit hit = last.poll();
+                assertNotNull(hit, boundary + " " + charset);
+                assertTrue(hit.snippet().endsWith(needle + " after"), boundary + " " + charset + ": " + hit.snippet());
+            }
+        }
+    }
+
+    @Test
     void theLastLineWithoutALineEndIsSearched() throws Exception {
         Fixtures.file(root, "t.txt", "one\r\ntwo\r\nthree needle");
 
