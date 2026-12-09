@@ -452,6 +452,43 @@ class CliContractTest {
         assertTrue(summary.out().startsWith("matches"), summary.out());
     }
 
+    @Test
+    void findRegexAndAllMatchesUseSchemaTwoWithAMatchesArray() throws Exception {
+        Cmd.file(dir, "a.txt", "ab12\nzz\nab345\n");
+        Cmd.Result all = Cmd.run("find", "-q", "-T", "ab[0-9]+", "--regex", "--all-matches", "-f", "json",
+                dir.toString());
+        assertEquals(0, all.exit(), all.err());
+        Map<?, ?> json = all.json();
+        assertEquals(2, ((Number) json.get("schema")).intValue());
+        Map<?, ?> summary = (Map<?, ?>) json.get("summary");
+        assertEquals(2, ((Number) summary.get("matches")).intValue());
+        assertEquals(1, ((Number) summary.get("files")).intValue());
+        Map<?, ?> item = (Map<?, ?>) ((List<?>) json.get("items")).get(0);
+        assertEquals(1, ((Number) item.get("line")).intValue(), "the schema 1 fields stay");
+        assertEquals("ab12", item.get("snippet"));
+        List<?> matches = (List<?>) item.get("matches");
+        assertEquals(2, matches.size());
+        assertEquals(3, ((Number) ((Map<?, ?>) matches.get(1)).get("line")).intValue());
+        assertEquals("ab345", ((Map<?, ?>) matches.get(1)).get("snippet"));
+
+        Cmd.Result first = Cmd.run("find", "-q", "-T", "ab[0-9]+", "--regex", "-f", "json", dir.toString());
+        Map<?, ?> firstJson = first.json();
+        assertEquals(1, ((Number) firstJson.get("schema")).intValue());
+        assertTrue(!((Map<?, ?>) ((List<?>) firstJson.get("items")).get(0)).containsKey("matches"),
+                "without --all-matches the output stays schema 1");
+
+        assertEquals(List.of(dir.resolve("a.txt") + ":1: ab12", dir.resolve("a.txt") + ":3: ab345"),
+                Cmd.run("find", "-q", "-T", "ab", "--all-matches", dir.toString()).outLines());
+        Cmd.Result limited = Cmd.run("find", "-q", "-T", "ab", "--all-matches", "--limit", "1", "-f", "jsonl",
+                dir.toString());
+        Map<?, ?> limitedSummary = (Map<?, ?>) limited.lastJson().get("summary");
+        assertEquals(1, ((Number) limitedSummary.get("matches")).intValue());
+        assertEquals(Boolean.TRUE, limitedSummary.get("limited"));
+
+        assertEquals(2, Cmd.run("find", "-q", "-T", "a(", "--regex", dir.toString()).exit(), "invalid regex");
+        assertEquals(2, Cmd.run("find", "-q", "--all-matches", dir.toString()).exit(), "needs --text");
+    }
+
     // ---- install-aliases --------------------------------------------------------------------------------------
 
     @Test

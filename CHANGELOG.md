@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.0
+
+- `find --regex`: `--text` is a Java regular expression, matched one line at a time (case-insensitive unless
+  `--match-case`); an invalid expression is a usage error (exit 2).
+- `find --all-matches`: every matching line of a file instead of only the first. Text and csv print one line per
+  matching line; json and jsonl write `"schema":2`, which keeps every schema 1 field (`line`/`snippet` hold the first
+  match) and adds a `matches` array of `{line, snippet}` per item and `summary.files`. `--limit` then counts
+  matching lines and `summary.matches` is the number of matching lines.
+
 ## 0.10.3
 
 - Windows: OneDrive (cloud placeholder) folders are entered like ordinary folders by find, folder size, delete and

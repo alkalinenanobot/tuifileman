@@ -188,6 +188,61 @@ class FileSearchTest {
         assertEquals("three needle", hit.snippet());
     }
 
+    private List<Hit> search(String text, boolean regex, boolean allMatches, int maxHits) {
+        last = new FileSearch(new Query(root, "*", false, text, false, regex, allMatches, FileSearch.UNLIMITED,
+                maxHits, relative -> false, org.ds.tuifileman.ignore.IgnoreMatcher.NONE));
+        last.run();
+        List<Hit> hits = new ArrayList<>();
+        for (Hit hit; (hit = last.poll()) != null; ) {
+            hits.add(hit);
+        }
+        return hits;
+    }
+
+    @Test
+    void aRegexIsMatchedOneLineAtATimeAndAnchorsWorkWithCrLf() throws Exception {
+        Fixtures.file(root, "a.txt", "error x1\r\nERROR 42\r\nno error 7 here\r\n");
+        Fixtures.file(root, "b.txt", "error\n42\n");
+
+        List<Hit> hits = search("^error [0-9]+$", true, false, FileSearch.UNLIMITED);
+        assertEquals(1, hits.size(), "a match never spans lines");
+        assertEquals(2, hits.get(0).line());
+        assertEquals("ERROR 42", hits.get(0).snippet());
+        assertEquals(List.of(), search("e.ror [0-9]+", false, false, FileSearch.UNLIMITED), "literal without regex");
+        assertEquals(List.of(), search("\\s+$", true, false, FileSearch.UNLIMITED), "the CR of a line is not part of it");
+        assertEquals(2, search("[0-9]\\z", true, false, FileSearch.UNLIMITED).size(), "\\z is the end of the line, CR or not");
+    }
+
+    @Test
+    void anEmptyLineRegexDoesNotMatchAfterTheLastLineEnd() throws Exception {
+        Fixtures.file(root, "a.txt", "one\r\ntwo\r\n");
+        Fixtures.file(root, "b.txt", "one\n\nthree");
+
+        List<Hit> hits = search("^$", true, true, FileSearch.UNLIMITED);
+        assertEquals(1, hits.size(), hits.toString());
+        assertEquals("b.txt", hits.get(0).name());
+        assertEquals(List.of(2), hits.get(0).matches().stream().map(FileSearch.Match::line).toList());
+    }
+
+    @Test
+    void allMatchesReportsEachMatchingLineOnceAndTheLimitCountsLines() throws Exception {
+        String longLine = "needle" + "x".repeat(70_000) + "needle";
+        Fixtures.file(root, "a.txt", "needle one\nnothing\n" + longLine + "\nneedle needle\n");
+
+        List<Hit> hits = search("NEEDLE", false, true, FileSearch.UNLIMITED);
+        assertEquals(1, hits.size());
+        assertEquals(List.of(1, 3, 4), hits.get(0).matches().stream().map(FileSearch.Match::line).toList(),
+                "one entry per line, also for a line read in pieces");
+        assertEquals(3, last.hitCount());
+        assertEquals(1, last.fileCount());
+        assertEquals(false, last.truncated());
+
+        hits = search("needle", false, true, 2);
+        assertEquals(List.of(1, 3), hits.get(0).matches().stream().map(FileSearch.Match::line).toList());
+        assertEquals(2, last.hitCount());
+        assertTrue(last.truncated());
+    }
+
     @Test
     void accentedTextIsFoundInUtf8ByCaseFormAndTheLineAndSnippetAreReported() throws Exception {
         // "\u00e1rv\u00edzt\u0171r\u0151": the capital forms are other bytes of the same length

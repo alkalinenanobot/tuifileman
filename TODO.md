@@ -17,8 +17,8 @@ notes; items marked "unverified" were never checked on a real setup.
 ## Features
 
 - Bookmarks: named entries, reordering, digit shortcuts.
-- Find (Alt+F7, `find`): regex for names and text, archives inside archives, a results panel that feeds
-  F5/F6/F8. The CLI streams matches unsorted; `--sort` and json collect them first.
+- Find (Alt+F7, `find`): regex for names, and for text in the file manager (`find --regex` has it), archives inside
+  archives, a results panel that feeds F5/F6/F8. The CLI streams matches unsorted; `--sort` and json collect them first.
 - Multi-rename: per-column colours in the preview, regex search, saved presets.
 - File compare: merge/copy blocks between the sides (with the editor), go to line/offset, folder arguments.
 - Directory sync: filters (only left/right/newer), compare by content in the background with progress,

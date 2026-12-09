@@ -7,6 +7,7 @@ import org.ds.tuifileman.fs.Glob;
 import org.ds.tuifileman.ignore.IgnoreMatcher;
 import org.ds.tuifileman.search.FileSearch;
 import org.ds.tuifileman.search.FileSearch.Hit;
+import org.ds.tuifileman.search.FileSearch.Match;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
@@ -16,6 +17,8 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 /**
  * {@code tuifileman find FOLDER}: the file search of the file manager (Alt+F7 there), for scripts and terminals.
@@ -27,8 +30,21 @@ final class FindCommand implements Cli.Command {
 
     private enum Format { TEXT, JSON, JSONL, CSV, NONE }
 
-    /** What a finished search found; {@code matches} is also right when the hits were streamed and not kept. */
-    private record Result(List<Hit> hits, int matches, long examined, int unreadable, boolean limited) { }
+    /** What a hit tells: the entry only, its first matching line, or every matching line (json/jsonl schema 2). */
+    private enum Detail {
+        NAMES, FIRST, ALL;
+
+        int schema() {
+            return this == ALL ? 2 : 1;
+        }
+    }
+
+    /**
+     * What a finished search found; {@code matches} (matching lines with {@link Detail#ALL}, else entries) and
+     * {@code files} are also right when the hits were streamed and not kept.
+     */
+    private record Result(List<Hit> hits, int matches, int files, long examined, int unreadable, boolean limited,
+                          Detail detail) { }
 
     @Override
     public int run(List<String> arguments) {
@@ -41,6 +57,8 @@ final class FindCommand implements Cli.Command {
                 .option("gitignore", 'g', false)
                 .option("depth", 'd', true)
                 .option("match-case", (char) 0, false)
+                .option("regex", (char) 0, false)
+                .option("all-matches", (char) 0, false)
                 .option("limit", (char) 0, true)
                 .option("sort", (char) 0, false)
                 .option("format", 'f', true)
@@ -58,6 +76,7 @@ final class FindCommand implements Cli.Command {
         int depth = FileSearch.UNLIMITED;
         int limit = FileSearch.UNLIMITED;
         Path root;
+        String text;
         List<PathMatcher> excludes;
         try {
             args.parse(arguments);
@@ -83,6 +102,18 @@ final class FindCommand implements Cli.Command {
             }
             root = root(args.positional().get(0));
             excludes = DiffCommand.excludes(args.all("exclude"));
+            text = args.get("text", "");
+            if (text.isEmpty() && (args.has("regex") || args.has("all-matches"))) {
+                throw new Args.UsageException("--regex and --all-matches need --text");
+            }
+            if (args.has("regex")) {
+                try {
+                    Pattern.compile(text);
+                } catch (PatternSyntaxException e) {
+                    throw new Args.UsageException("--text is not a valid regular expression: " + e.getDescription()
+                            + " at index " + e.getIndex());
+                }
+            }
         } catch (Args.UsageException e) {
             return Cli.usageError(COMMAND, e.getMessage());
         }
@@ -106,10 +137,9 @@ final class FindCommand implements Cli.Command {
             } catch (IOException e) {
                 return fatal(err, e.getMessage());
             }
-            String text = args.get("text", "");
             FileSearch.Query query = new FileSearch.Query(root, String.join(";", args.all("name")), args.has("archives"),
-                    text, args.has("match-case"), depth, limit, relative -> DiffCommand.excluded(relative, excludes),
-                    ignore);
+                    text, args.has("match-case"), args.has("regex"), args.has("all-matches"), depth, limit,
+                    relative -> DiffCommand.excluded(relative, excludes), ignore);
             return search(args, console, format, progressMode, query);
         } finally {
             Archives.closeAll();
@@ -121,7 +151,7 @@ final class FindCommand implements Cli.Command {
         Console.Out err = console.err();
         Console.Out out = console.out();
         FileSearch search = new FileSearch(query);
-        boolean content = !query.text().isEmpty();
+        Detail detail = query.text().isEmpty() ? Detail.NAMES : query.allMatches() ? Detail.ALL : Detail.FIRST;
         boolean summaryOnly = args.has("summary");
         // Matches are printed as they are found, so a long search shows results at once and a caller that stops
         // reading (or is killed) keeps what it got. json is one document and --sort asks for path order: both
@@ -134,7 +164,7 @@ final class FindCommand implements Cli.Command {
         Stats.begin(args.has("stats"), "scan");
         Stats.roots(query.root());
         if (stream) {
-            header(out, format, content);
+            header(out, format, detail);
         }
         List<Hit> hits = new ArrayList<>();
         Thread worker = new Thread(search::run, "find");
@@ -153,10 +183,10 @@ final class FindCommand implements Cli.Command {
                     search.cancel();
                     break;
                 }
-                take(search, hits, out, format, content, stream, collect, barBesideMatches ? progress : null);
+                take(search, hits, out, format, detail, stream, collect, barBesideMatches ? progress : null);
             }
         }
-        take(search, hits, out, format, content, stream, collect, null);
+        take(search, hits, out, format, detail, stream, collect, null);
         out.flush();
         if (Cli.CANCEL.get()) {
             return Exit.CANCELLED;
@@ -172,17 +202,18 @@ final class FindCommand implements Cli.Command {
         Stats.phase("report");
         Stats.totals(search.examined(), 0);
 
-        Result result = new Result(hits, search.hitCount(), search.examined(), search.unreadable(), search.truncated());
+        Result result = new Result(hits, search.hitCount(), search.fileCount(), search.examined(), search.unreadable(),
+                search.truncated(), detail);
         if (collect) {
             hits.sort(FileSearch.BY_PATH);
         }
         if (format == Format.JSON) {
-            json(out, query, result, content, summaryOnly);
+            json(out, query, result, summaryOnly);
         } else {
             if (collect) {
-                header(out, format, content);
+                header(out, format, detail);
                 for (Hit hit : hits) {
-                    line(out, format, hit, content);
+                    line(out, format, hit, detail);
                 }
             }
             footer(out, format, result, summaryOnly);
@@ -205,7 +236,7 @@ final class FindCommand implements Cli.Command {
      * Moves the hits found so far to the output (streaming) or to the list (sorting, json). A {@code bar} is
      * hidden from the first hit on until they are written.
      */
-    private static void take(FileSearch search, List<Hit> hits, Console.Out out, Format format, boolean content,
+    private static void take(FileSearch search, List<Hit> hits, Console.Out out, Format format, Detail detail,
                              boolean stream, boolean collect, Progress bar) {
         Hit first = search.poll();
         boolean hold = bar != null && first != null;
@@ -213,7 +244,7 @@ final class FindCommand implements Cli.Command {
             bar.suspend();
         }
         try {
-            takeFrom(first, search, hits, out, format, content, stream, collect);
+            takeFrom(first, search, hits, out, format, detail, stream, collect);
         } finally {
             if (hold) {
                 bar.resume();
@@ -222,11 +253,11 @@ final class FindCommand implements Cli.Command {
     }
 
     private static void takeFrom(Hit first, FileSearch search, List<Hit> hits, Console.Out out, Format format,
-                                 boolean content, boolean stream, boolean collect) {
+                                 Detail detail, boolean stream, boolean collect) {
         int printed = 0;
         for (Hit hit = first; hit != null; hit = search.poll()) {
             if (stream) {
-                line(out, format, hit, content);
+                line(out, format, hit, detail);
                 // Looking at the stream flushes it, so only now and then; the reader of a pipe may be gone
                 // (find ... | head) and every further line would only be thrown away.
                 if (++printed % 256 == 0 && out.failed()) {
@@ -289,42 +320,63 @@ final class FindCommand implements Cli.Command {
     }
 
     /** What comes before the first match: the column names of csv. */
-    private static void header(Console.Out out, Format format, boolean content) {
+    private static void header(Console.Out out, Format format, Detail detail) {
         if (format == Format.CSV) {
-            out.println("entry,path,archive,size,modified" + (content ? ",line,snippet" : ""));
+            out.println("entry,path,archive,size,modified" + (detail != Detail.NAMES ? ",line,snippet" : ""));
         }
     }
 
-    /** One match, in a format that has one line per match. */
-    private static void line(Console.Out out, Format format, Hit hit, boolean content) {
+    /** One hit, in a format that has one line per match (per matching line in text and csv). */
+    private static void line(Console.Out out, Format format, Hit hit, Detail detail) {
         switch (format) {
-            case TEXT -> out.println(hit.path() + (hit.directory() ? "/" : "")
-                    + (content ? out.style(Style.MUTED, ":" + hit.line() + ": " + hit.snippet()) : ""));
-            case JSONL -> out.println("{\"schema\":1,\"kind\":\"item\"," + jsonItem(hit, content).substring(1));
-            case CSV -> out.println(entry(hit) + "," + Csv.field(hit.path()) + ","
-                    + (hit.archive() == null ? "" : Csv.field(hit.archive())) + "," + hit.size() + ","
-                    + Instant.ofEpochMilli(hit.modified())
-                    + (content ? "," + hit.line() + "," + Csv.field(hit.snippet()) : ""));
+            case TEXT -> {
+                if (detail == Detail.NAMES) {
+                    out.println(hit.path() + (hit.directory() ? "/" : ""));
+                }
+                for (Match match : hit.matches()) {
+                    out.println(hit.path() + out.style(Style.MUTED, ":" + match.line() + ": " + match.snippet()));
+                }
+            }
+            case JSONL -> out.println("{\"schema\":" + detail.schema() + ",\"kind\":\"item\","
+                    + jsonItem(hit, detail).substring(1));
+            case CSV -> {
+                String file = entry(hit) + "," + Csv.field(hit.path()) + ","
+                        + (hit.archive() == null ? "" : Csv.field(hit.archive())) + "," + hit.size() + ","
+                        + Instant.ofEpochMilli(hit.modified());
+                if (detail == Detail.NAMES) {
+                    out.println(file);
+                }
+                for (Match match : hit.matches()) {
+                    out.println(file + "," + match.line() + "," + Csv.field(match.snippet()));
+                }
+            }
             default -> { }
         }
     }
 
     /** What comes after the last match: the counts (always for jsonl, with {@code -S} for text and csv). */
     private static void footer(Console.Out out, Format format, Result result, boolean summaryOnly) {
+        boolean files = result.detail() == Detail.ALL;
         switch (format) {
             case TEXT -> {
                 if (summaryOnly) {
                     out.println(String.format("%-14s%d", "matches", result.matches()));
+                    if (files) {
+                        out.println(String.format("%-14s%d", "files", result.files()));
+                    }
                     out.println(String.format("%-14s%d", "examined", result.examined()));
                     out.println(String.format("%-14s%d", "unreadable", result.unreadable()));
                 }
             }
-            case JSONL -> out.println("{\"schema\":1,\"kind\":\"summary\",\"summary\":" + jsonSummary(result)
-                    + Stats.json() + "}");
+            case JSONL -> out.println("{\"schema\":" + result.detail().schema() + ",\"kind\":\"summary\",\"summary\":"
+                    + jsonSummary(result) + Stats.json() + "}");
             case CSV -> {
                 if (summaryOnly) {
                     out.println("what,count");
                     out.println("matches," + result.matches());
+                    if (files) {
+                        out.println("files," + result.files());
+                    }
                     out.println("examined," + result.examined());
                     out.println("unreadable," + result.unreadable());
                 }
@@ -337,44 +389,57 @@ final class FindCommand implements Cli.Command {
         int count = result.matches();
         String found = count == 0 ? err.style(Style.WARN, "no matches")
                 : err.style(Style.OK, count + (count == 1 ? " match" : " matches"));
+        String files = result.detail() == Detail.ALL && count > 0
+                ? err.style(Style.MUTED, " in " + result.files() + (result.files() == 1 ? " file" : " files")) : "";
         String limit = result.limited() ? err.style(Style.WARN, "  ·  stopped at the --limit") : "";
         String unreadable = result.unreadable() > 0
                 ? err.style(Style.MUTED, "  ·  ") + err.style(Style.ERROR, result.unreadable() + " unreadable") : "";
-        return found + err.style(Style.MUTED, "  ·  " + result.examined() + " entries examined") + limit + unreadable;
+        return found + files + err.style(Style.MUTED, "  ·  " + result.examined() + " entries examined") + limit
+                + unreadable;
     }
 
-    private static String jsonItem(Hit hit, boolean content) {
+    private static String jsonItem(Hit hit, Detail detail) {
         StringBuilder text = new StringBuilder("{\"entry\":\"").append(entry(hit)).append("\",\"path\":")
                 .append(Json.quote(hit.path())).append(",\"archive\":")
                 .append(hit.archive() == null ? "null" : Json.quote(hit.archive()))
                 .append(",\"size\":").append(hit.size()).append(",\"modified\":\"")
                 .append(Instant.ofEpochMilli(hit.modified())).append('"');
-        if (content) {
+        if (detail != Detail.NAMES) {
             text.append(",\"line\":").append(hit.line()).append(",\"snippet\":").append(Json.quote(hit.snippet()));
+        }
+        if (detail == Detail.ALL) {
+            text.append(",\"matches\":[");
+            for (int i = 0; i < hit.matches().size(); i++) {
+                Match match = hit.matches().get(i);
+                text.append(i == 0 ? "" : ",").append("{\"line\":").append(match.line()).append(",\"snippet\":")
+                        .append(Json.quote(match.snippet())).append('}');
+            }
+            text.append(']');
         }
         return text.append('}').toString();
     }
 
     private static String jsonSummary(Result result) {
-        return "{\"matches\":" + result.matches() + ",\"examined\":" + result.examined()
+        return "{\"matches\":" + result.matches()
+                + (result.detail() == Detail.ALL ? ",\"files\":" + result.files() : "")
+                + ",\"examined\":" + result.examined()
                 + ",\"unreadable\":" + result.unreadable() + ",\"limited\":" + result.limited() + "}";
     }
 
-    private static void json(Console.Out out, FileSearch.Query query, Result result, boolean content,
-                             boolean summaryOnly) {
+    private static void json(Console.Out out, FileSearch.Query query, Result result, boolean summaryOnly) {
         StringBuilder text = new StringBuilder();
-        text.append("{\"schema\":1,\"command\":\"find\",\"root\":").append(Json.quote(query.root().toString()))
-                .append(",\"names\":[");
+        text.append("{\"schema\":").append(result.detail().schema()).append(",\"command\":\"find\",\"root\":")
+                .append(Json.quote(query.root().toString())).append(",\"names\":[");
         List<String> names = Glob.split(query.names());
         for (int i = 0; i < names.size(); i++) {
             text.append(i == 0 ? "" : ",").append(Json.quote(names.get(i)));
         }
-        text.append("],\"text\":").append(content ? Json.quote(query.text()) : "null")
+        text.append("],\"text\":").append(result.detail() != Detail.NAMES ? Json.quote(query.text()) : "null")
                 .append(",\"summary\":").append(jsonSummary(result));
         if (!summaryOnly) {
             text.append(",\"items\":[");
             for (int i = 0; i < result.hits().size(); i++) {
-                text.append(i == 0 ? "\n" : ",\n").append(jsonItem(result.hits().get(i), content));
+                text.append(i == 0 ? "\n" : ",\n").append(jsonItem(result.hits().get(i), result.detail()));
             }
             text.append(result.hits().isEmpty() ? "]" : "\n]");
         }
@@ -391,12 +456,15 @@ final class FindCommand implements Cli.Command {
                 + " (a pattern without a wildcard matches names that contain it; default: every name; never case sensitive)"},
             {"-T, --text TEXT", "only files that contain this text (binary files are skipped; case-insensitive unless --match-case)"},
             {"    --match-case", "--text is case sensitive"},
+            {"    --regex", "--text is a Java regular expression, matched one line at a time (a match never spans lines)"},
+            {"    --all-matches", "every matching line of a file, not only the first (text/csv: one line each; json/jsonl:"
+                + " a \"matches\" array per file, a \"files\" count and schema 2)"},
             {"-A, --archives", "also search inside zip, jar, war, ear, apk, aar, whl, nupkg and vsix files (an archive counts as a folder)"},
             {"-x, --exclude GLOB", "leave out matching names or paths below FOLDER (repeatable); a matching folder is not entered, e.g. -x .git -x node_modules"},
             {"-g, --gitignore", "also leave out what the .gitignore files in FOLDER and below ignore (.git itself is not skipped: add -x .git)"},
             {"    --ignore-file FILE", "extra ignore rules in .gitignore syntax (repeatable)"},
             {"-d, --depth N", "folder levels to search: 1 = only FOLDER itself (default: all)"},
-            {"    --limit N", "stop after N matches (which ones is undefined: folders are read in parallel)"},
+            {"    --limit N", "stop after N matches, with --all-matches N matching lines (which ones is undefined: folders are read in parallel)"},
             {"    --sort", "list the matches in path order (waits for the end of the search; json is always in path order)"},
             {"-f, --format FORMAT", "text (default), json, jsonl, csv or none; written to stdout"},
             {"-S, --summary", "only the counts"},
@@ -417,7 +485,7 @@ final class FindCommand implements Cli.Command {
         }
         out.println();
         out.println(out.style(Style.BOLD, "Output  ") + "  absolute paths (inside an archive: C:\\a.zip!/dir/file), printed as found, "
-                + "in no fixed order unless --sort; with --text each line is path:line: text of the first match");
+                + "in no fixed order unless --sort; with --text each line is path:line: text of the first match (every match with --all-matches)");
         out.println(out.style(Style.BOLD, "Quoting ") + "  quote patterns (-N '*.txt') so the shell does not expand them; "
                 + "PowerShell splits an unquoted a,b into two arguments - repeat -N or quote it");
         out.println(out.style(Style.BOLD, "Streams ") + "  result on stdout; progress, summary and errors on stderr");

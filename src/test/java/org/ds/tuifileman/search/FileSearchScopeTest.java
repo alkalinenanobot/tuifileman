@@ -63,7 +63,8 @@ class FileSearchScopeTest {
 
     private Query query(Path start, String names, boolean archives, String text, Predicate<String> excluded,
                         IgnoreMatcher ignore) {
-        return new Query(start, names, archives, text, false, FileSearch.UNLIMITED, FileSearch.UNLIMITED, excluded, ignore);
+        return new Query(start, names, archives, text, false, false, false, FileSearch.UNLIMITED, FileSearch.UNLIMITED,
+                excluded, ignore);
     }
 
     @Test

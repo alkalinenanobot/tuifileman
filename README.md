@@ -57,7 +57,7 @@ Then:
 ```powershell
 tuifileman                                   # file manager; both panels open where they were last time
 tuifileman D:\src D:\backup                  # optional start folders: tuifileman [left [right]]
-java -jar target\tuifileman-0.10.3.jar       # the same from the jar
+java -jar target\tuifileman-0.11.0.jar       # the same from the jar
 tuifileman diff D:\a D:\b                    # command line mode, see below
 ```
 
@@ -362,7 +362,9 @@ tuifileman help copy                            # all options
   exit 3. An unreadable root is a fatal error (exit 4).
 - `find FOLDER` (the engine of Alt+F7, same rules: `-N/--name` wildcards `*` `?`, several patterns separated
   by `,`/`;` or by repeating the option, a pattern without a wildcard matches names that contain it, names
-  never case sensitive; `-T/--text` content, `--match-case`; `-A/--archives`; `-d/--depth N`, 1 = the folder
+  never case sensitive; `-T/--text` content, `--match-case`, `--regex` (the text is a Java regular expression,
+  matched one line at a time, so a match never spans lines), `--all-matches` (every matching line of a file, not
+  only the first; `--limit` then counts matching lines); `-A/--archives`; `-d/--depth N`, 1 = the folder
   only; `--limit N`, `--sort`; `-x/--exclude GLOB`, `-g/--gitignore` and `--ignore-file FILE` as in `diff`:
   an excluded or ignored folder is not entered, `.git` is only skipped with `-x .git`). FOLDER may also be an
   archive file (zip, jar, docx ...; read through the JDK zip support, so it is searched as a folder and every
@@ -370,9 +372,13 @@ tuifileman help copy                            # all options
   required. Read-only. stdout: absolute paths, printed as they are
   found (so a long search shows results at once and `find ... | head` stops early) in no fixed order, unless
   `--sort` waits for the end and lists them in path order (json is one document and always in path order); with `--text`
-  `path:line: text`; `-f text|json|jsonl|csv|none` and `-S/--summary` work as in `diff` (json has `schema`,
+  `path:line: text` (one line per matching line with `--all-matches`); `-f text|json|jsonl|csv|none` and
+  `-S/--summary` work as in `diff` (json has `schema`,
   `command`, `root`, `names`, `text`, `summary` with `matches`/`examined`/`unreadable`/`limited`, and `items`
-  with `entry`, `path`, `archive`, `size`, `modified`, plus `line`/`snippet` for a text search). Exit 0 matches,
+  with `entry`, `path`, `archive`, `size`, `modified`, plus `line`/`snippet` of the first match for a text
+  search; `--all-matches` makes it `"schema":2`: the same fields, plus `summary.files` (`matches` then counts
+  matching lines) and per item a `matches` array of `{line, snippet}`; csv and text get one row per matching
+  line). Exit 0 matches,
   1 no matches (like grep), 2 usage, 3 incomplete: folders that cannot be read are listed on stderr and nothing
   can be said about them (a search of a whole drive usually ends with 3), 4 error. Unlike the file manager the
   command has no 100,000-match cap. Quote patterns (`-N '*.c'`); PowerShell splits an unquoted `a,b`
@@ -444,7 +450,8 @@ tuifileman help copy                            # all options
   possible). A different file of that name is kept unless `--force`; `--remove` deletes only links to, or
   copies of, the program. A link keeps the build it was made from: run it again with `--force` after a rebuild.
 
-- stdout carries only the result (`--format text|json|jsonl|csv|none`, JSON has `"schema":1`);
+- stdout carries only the result (`--format text|json|jsonl|csv|none`, JSON has `"schema":1`; `find
+  --all-matches` writes `"schema":2`);
   progress, the summary and errors go to stderr, so redirecting stdout keeps the progress bar.
 - Progress `--progress auto|bar|lines|json|none`: `auto` is a live bar when stderr is a terminal
   and silent otherwise; `-q` silences everything but errors.
@@ -463,9 +470,9 @@ Needs a JDK 25+ and Maven. The console backend is JNA with the Win32 API on Wind
 terminal on Linux.
 
 ```powershell
-mvn package                                  # fat jar: target\tuifileman-0.10.3.jar (runs the JUnit tests first)
+mvn package                                  # fat jar: target\tuifileman-0.11.0.jar (runs the JUnit tests first)
 mvn test                                     # tests only
-java -jar target\tuifileman-0.10.3.jar
+java -jar target\tuifileman-0.11.0.jar
 .\native\native.ps1 -Build                   # GraalVM native exe from the fat jar: target\dist\tuifileman.exe (single file)
 .\native\package.ps1                         # release zip + SHA-256 in target\release
 ```

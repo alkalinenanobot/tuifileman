@@ -77,6 +77,10 @@ public final class FileSearch {
      * @param inArchives also look into zip-like archives (an archive counts as a folder)
      * @param text only files that contain this text (empty: names only); a text search skips folders
      * @param matchCase whether {@code text} is case sensitive (names never are)
+     * @param regex {@code text} is a regular expression, matched against one line at a time (so a match never
+     *     spans lines); otherwise it is literal
+     * @param allMatches report every matching line of a file, not only the first; {@code maxHits} then counts
+     *     matching lines
      * @param maxDepth folder levels to look at: 1 is {@code root} only, {@link #UNLIMITED} everything below
      * @param maxHits the search stops after this many hits (which ones is undefined: the folders are read in
      *     parallel); {@link #UNLIMITED} for none
@@ -84,17 +88,19 @@ public final class FileSearch {
      *     it excludes is not entered
      * @param ignore {@code .gitignore}-style rules of the real folders; {@link IgnoreMatcher#NONE} for none
      */
-    public record Query(Path root, String names, boolean inArchives, String text, boolean matchCase, int maxDepth,
-                        int maxHits, Predicate<String> excluded, IgnoreMatcher ignore) {
+    public record Query(Path root, String names, boolean inArchives, String text, boolean matchCase, boolean regex,
+                        boolean allMatches, int maxDepth, int maxHits, Predicate<String> excluded,
+                        IgnoreMatcher ignore) {
         /** A query with the {@link #MAX_HITS} limit of the file manager. */
         public Query(Path root, String names, boolean inArchives, String text, boolean matchCase, int maxDepth) {
             this(root, names, inArchives, text, matchCase, maxDepth, MAX_HITS);
         }
 
-        /** A query that leaves nothing out. */
+        /** A literal, first-match query that leaves nothing out. */
         public Query(Path root, String names, boolean inArchives, String text, boolean matchCase, int maxDepth,
                      int maxHits) {
-            this(root, names, inArchives, text, matchCase, maxDepth, maxHits, relative -> false, IgnoreMatcher.NONE);
+            this(root, names, inArchives, text, matchCase, false, false, maxDepth, maxHits, relative -> false,
+                    IgnoreMatcher.NONE);
         }
     }
 
@@ -102,11 +108,11 @@ public final class FileSearch {
      * One match. For a plain file {@code archive} is null and {@code folder} the real folder; inside an archive
      * {@code archive} is the archive file and {@code folder} the folder in it.
      *
-     * @param line line number of the first match of the text, 0 when only the name was searched
-     * @param snippet that line around the match, empty when only the name was searched
+     * @param matches the matching lines in file order: the first one, or all with {@link Query#allMatches};
+     *     empty when only the name was searched
      */
     public record Hit(String archive, String folder, String name, boolean directory, long size, long modified,
-                      int line, String snippet) {
+                      List<Match> matches) {
         /** "C:\data\a.txt", or "C:\data\a.zip!/dir/b.txt" inside an archive. */
         public String path() {
             if (archive == null) {
@@ -114,7 +120,20 @@ public final class FileSearch {
             }
             return archive + "!" + (folder.endsWith("/") ? folder : folder + "/") + name;
         }
+
+        /** Line number of the first match of the text, 0 when only the name was searched. */
+        public int line() {
+            return matches.isEmpty() ? 0 : matches.get(0).line();
+        }
+
+        /** The first matching line around the match, empty when only the name was searched. */
+        public String snippet() {
+            return matches.isEmpty() ? "" : matches.get(0).snippet();
+        }
     }
+
+    /** A matching line: its number (from 1) and the line around the (first) match on it. */
+    public record Match(int line, String snippet) { }
 
     private final Query query;
     private final Predicate<String> nameFilter;
@@ -126,6 +145,9 @@ public final class FileSearch {
     private final Queue<Hit> hits = new ConcurrentLinkedQueue<>();
     private final AtomicLong examined = new AtomicLong();
     private final AtomicInteger found = new AtomicInteger();
+    private final AtomicInteger files = new AtomicInteger();
+    /** {@link #found} counts matching lines, reserved while a file is read, not files. */
+    private final boolean countsLines;
     private final AtomicInteger unreadable = new AtomicInteger();
     private final Queue<String[]> unreadableSamples = new ConcurrentLinkedQueue<>();
     private volatile boolean cancelled;
@@ -137,12 +159,16 @@ public final class FileSearch {
     public FileSearch(Query query) {
         this.query = query;
         this.nameFilter = nameFilter(query.names());
-        this.textPattern = query.text().isEmpty() ? null : Pattern.compile(query.text(),
-                Pattern.LITERAL | (query.matchCase() ? 0 : Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
-        // characters outside the basic plane are matched as one by the regular expression, not by the quick pass
-        this.quickText = query.text().isEmpty() || query.text().chars().anyMatch(c -> Character.isSurrogate((char) c))
+        int caseFlags = query.matchCase() ? 0 : Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
+        this.textPattern = query.text().isEmpty() ? null
+                : Pattern.compile(query.text(), query.regex() ? caseFlags : caseFlags | Pattern.LITERAL);
+        this.countsLines = query.allMatches() && textPattern != null;
+        // both quick passes look for literal text; characters outside the basic plane are matched as one by the
+        // regular expression, not by the quick pass
+        this.quickText = query.text().isEmpty() || query.regex()
+                || query.text().chars().anyMatch(c -> Character.isSurrogate((char) c))
                 ? null : new QuickText(query.text(), query.matchCase());
-        this.byteQuick = ByteQuick.of(query.text(), query.matchCase());
+        this.byteQuick = query.regex() ? null : ByteQuick.of(query.text(), query.matchCase());
     }
 
     /** Whether a file name matches any of the patterns of the list; see {@link Query#names}. */
@@ -184,8 +210,14 @@ public final class FileSearch {
         return examined.get();
     }
 
+    /** Hits so far; with {@link Query#allMatches} and a text, matching lines. */
     public int hitCount() {
         return found.get();
+    }
+
+    /** Files (and folders) reported so far. */
+    public int fileCount() {
+        return files.get();
     }
 
     /** Folders and archives that could not be read. */
@@ -311,7 +343,7 @@ public final class FileSearch {
                     boolean nameMatches = nameFilter.test(name);
                     if (Entries.isPlainDirectory(path, attrs)) {
                         if (nameMatches && textPattern == null) {
-                            report(new Hit(archive, folderText, name, true, 0, attrs.lastModifiedTime().toMillis(), 0, ""));
+                            report(new Hit(archive, folderText, name, true, 0, attrs.lastModifiedTime().toMillis(), List.of()));
                         }
                         if (depth < query.maxDepth()) {
                             subs.add(new FolderTask(path, archive, depth + 1, entryPath, ignore.enter(name, path, path)).fork());
@@ -341,16 +373,15 @@ public final class FileSearch {
                                  List<ForkJoinTask<Void>> subs) {
             long modified = attrs.lastModifiedTime().toMillis();
             if (textPattern == null) {
-                report(new Hit(archive, folderText, name, false, attrs.size(), modified, 0, ""));
+                report(new Hit(archive, folderText, name, false, attrs.size(), modified, List.of()));
             } else if (attrs.isRegularFile() && attrs.size() > 0) {
                 Runnable read = () -> {
                     if (cancelled) {
                         return; // queued before the search was stopped
                     }
-                    String[] match = findText(path);
-                    if (match != null) {
-                        report(new Hit(archive, folderText, name, false, attrs.size(), modified,
-                                Integer.parseInt(match[0]), match[1]));
+                    List<Match> matches = findText(path);
+                    if (!matches.isEmpty()) {
+                        report(new Hit(archive, folderText, name, false, attrs.size(), modified, matches));
                     }
                 };
                 if (archive == null && attrs.size() >= FORK_BYTES) {
@@ -394,13 +425,22 @@ public final class FileSearch {
     }
 
     private void report(Hit hit) {
+        if (!countsLines && !reserve()) {
+            return;
+        }
+        files.incrementAndGet();
+        hits.add(hit);
+    }
+
+    /** Counts one hit; false (and the search stops) when that would pass {@link Query#maxHits}. */
+    private boolean reserve() {
         if (found.incrementAndGet() > query.maxHits()) {
             found.decrementAndGet();
             truncated = true;
             cancelled = true;
-            return;
+            return false;
         }
-        hits.add(hit);
+        return true;
     }
 
     private static boolean isArchiveName(String name) {
@@ -410,14 +450,14 @@ public final class FileSearch {
 
     // ---- text search ----
 
-    /** {line number, snippet} of the first line that contains the text, or null (also for binary or unreadable files). */
-    private String[] findText(Path file) {
+    /** The matching lines (see {@link Query#allMatches}); empty for none and for binary or unreadable files. */
+    private List<Match> findText(Path file) {
         Charset charset;
         try (InputStream in = Files.newInputStream(file)) {
             byte[] head = in.readNBytes(SNIFF);
             charset = textCharset(head);
             if (charset == null) {
-                return null;
+                return List.of();
             }
             // Most files do not contain the text at all, and a pass that only asks "is it there" is far faster than
             // the line by line pass below, which is only needed for the line number and the snippet.
@@ -425,26 +465,26 @@ public final class FileSearch {
                     || charset == StandardCharsets.UTF_8)) {
                 long at = byteQuick.indexOf(new SequenceInputStream(new ByteArrayInputStream(head), in), this);
                 if (at < 0) {
-                    return null;
+                    return List.of();
                 }
-                String[] hit = lineAt(file, at, charset);
+                Match hit = query.allMatches() ? null : lineAt(file, at, charset);
                 if (hit != null) {
-                    return hit;
+                    return List.of(hit);
                 }
             } else if (quickText != null && !mayContain(
                     textReader(new SequenceInputStream(new ByteArrayInputStream(head), in), charset))) {
-                return null;
+                return List.of();
             }
         } catch (IOException | RuntimeException e) {
-            return null;
+            return List.of();
         }
         if (cancelled) {
-            return null;
+            return List.of();
         }
         try (Reader reader = textReader(Files.newInputStream(file), charset)) {
-            return firstMatch(reader);
+            return matchingLines(reader);
         } catch (IOException | RuntimeException e) {
-            return null;
+            return List.of();
         }
     }
 
@@ -452,7 +492,7 @@ public final class FileSearch {
      * Line number and snippet of the line that holds the match at byte {@code at}, read without decoding the file
      * up to there; null when that line is too long to be treated as one (the line pass then does it its way).
      */
-    private String[] lineAt(Path file, long at, Charset charset) {
+    private Match lineAt(Path file, long at, Charset charset) {
         try (java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(file)) {
             byte[] buf = ByteQuick.buffer();
             ByteBuffer wrapped = ByteBuffer.wrap(buf);
@@ -724,42 +764,71 @@ public final class FileSearch {
         }
     }
 
-    private String[] firstMatch(Reader reader) throws IOException {
+    /**
+     * The line pass: the first matching line, or with {@link Query#allMatches} every one (each takes one of the
+     * {@link Query#maxHits}; the lines found until the limit or a cancel are kept).
+     */
+    private List<Match> matchingLines(Reader reader) throws IOException {
         Matcher matcher = textPattern.matcher("");
-        int carry = query.text().length() - 1;
+        // pieces of a long line overlap so that a literal match is not cut; a regex match has no known length
+        int carry = query.regex() ? 0 : query.text().length() - 1;
+        List<Match> matches = new ArrayList<>(1);
         StringBuilder line = new StringBuilder();
         char[] chunk = new char[CHUNK];
         int number = 1;
         int read;
-        while ((read = reader.read(chunk)) > 0) {
-            if (cancelled) {
-                return null;
-            }
+        while ((read = reader.read(chunk)) > 0 && !cancelled) {
             for (int i = 0; i < read; i++) {
                 char c = chunk[i];
                 if (c == '\n') {
-                    String[] found = matchLine(matcher, line, number);
-                    if (found != null) {
-                        return found;
+                    if (!line.isEmpty() && line.charAt(line.length() - 1) == '\r') {
+                        line.setLength(line.length() - 1); // a CRLF line is matched without its CR
+                    }
+                    if (!collect(matcher, line, number, matches)) {
+                        return matches;
                     }
                     line.setLength(0);
                     number++;
                 } else {
                     line.append(c);
-                    if (line.length() >= LINE_CAP) {
-                        String[] found = matchLine(matcher, line, number);
-                        if (found != null) {
-                            return found;
+                    // a CR is kept with its line until the next character shows whether it ends the line
+                    if (line.length() >= LINE_CAP && c != '\r') {
+                        if (!collect(matcher, line, number, matches)) {
+                            return matches;
                         }
                         line.delete(0, line.length() - carry);
                     }
                 }
             }
         }
-        return matchLine(matcher, line, number);
+        // after a final line end there is no further line (a regex such as ^$ would match the empty rest)
+        if (!cancelled && !line.isEmpty()) {
+            collect(matcher, line, number, matches);
+        }
+        return matches;
     }
 
-    private static String[] matchLine(Matcher matcher, StringBuilder line, int number) {
+    /** Adds the match of this line (one per line, also for a long line read in pieces); false when the file is done. */
+    private boolean collect(Matcher matcher, StringBuilder line, int number, List<Match> matches) {
+        if (!matches.isEmpty() && matches.get(matches.size() - 1).line() == number) {
+            return true;
+        }
+        Match match = matchLine(matcher, line, number);
+        if (match == null) {
+            return true;
+        }
+        if (!query.allMatches()) {
+            matches.add(match);
+            return false;
+        }
+        if (!reserve()) {
+            return false;
+        }
+        matches.add(match);
+        return true;
+    }
+
+    private static Match matchLine(Matcher matcher, StringBuilder line, int number) {
         matcher.reset(line);
         if (!matcher.find()) {
             return null;
@@ -771,7 +840,7 @@ public final class FileSearch {
             char c = line.charAt(i);
             snippet.append(Character.isISOControl(c) ? ' ' : c);
         }
-        return new String[] {Integer.toString(number), snippet.toString().strip()};
+        return new Match(number, snippet.toString().strip());
     }
 
     /**

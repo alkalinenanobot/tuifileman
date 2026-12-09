@@ -26,7 +26,7 @@ public final class Cli {
     }
 
     static final String NAME = "tuifileman";
-    static final String VERSION = "0.10.3";
+    static final String VERSION = "0.11.0";
     private static final Set<String> IMPLEMENTED = Set.of("diff", "compare", "copy", "move", "delete", "sync", "rename", "find",
             "cat", AliasCommand.COMMAND);
     /** Planned commands: recognised so that a typo or an early try gets a clear message, not a folder error. */
