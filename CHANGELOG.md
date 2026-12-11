@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.12.1
+
+- Find: faster text search in large files. `--all-matches` is one pass over the file that counts line ends eight bytes
+  at a time and decodes only the bytes around each match. `--regex` looks for a literal text that the expression
+  requires (`total instances: ` in `total instances: [0-9]+`) and runs the expression only on the lines that contain
+  it. A regex without such a literal reads each line from a byte buffer and matches an ASCII line without copying it.
+  Results are the same as before, including lines longer than 64 KB.
+
 ## 0.12.0
 
 - Find (`Alt+F7`, `find`): a file whose first 8 KB are ASCII is no longer taken for plain UTF-8. It is read as UTF-8

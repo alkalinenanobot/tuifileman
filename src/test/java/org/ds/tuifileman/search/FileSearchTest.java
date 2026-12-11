@@ -367,6 +367,178 @@ class FileSearchTest {
     }
 
     @Test
+    void allMatchesFindsMatchesAcrossBlockBoundariesAndVeryLongLines() throws Exception {
+        String needle = "BoundaryNeedle";
+        StringBuilder body = new StringBuilder();
+        // Hit on line 1 (inside SNIFF head)
+        body.append("start ").append(needle).append(" first\r\n");
+        int line = 2;
+        // Put a hit straddling the 1 MiB - CONTEXT_AFTER boundary
+        int boundary1 = (1 << 20) - 1024;
+        while (body.length() < boundary1 - 5) {
+            body.append("filler line ").append(line++).append('\n');
+        }
+        body.setLength(boundary1 - 5);
+        int hitLine2 = (int) body.chars().filter(c -> c == '\n').count() + 1;
+        body.append(needle).append(" across block1\r\n");
+        line = hitLine2 + 1;
+        // Very long line (> 1.1 MiB) with two hits far apart: must still report once
+        int longHitLine = line;
+        body.append("a".repeat(5000)).append(needle).append("b".repeat(1_100_000)).append(needle).append("c".repeat(1000)).append('\n');
+        line++;
+        // Final line without trailing newline
+        int lastHitLine = line;
+        body.append("tail ").append(needle).append(" end");
+        Fixtures.file(root, "bigall.txt", body.toString());
+
+        List<Hit> hits = search("boundaryneedle", false, true, FileSearch.UNLIMITED);
+        assertEquals(1, hits.size());
+        assertEquals(List.of(1, hitLine2, longHitLine, lastHitLine),
+                hits.get(0).matches().stream().map(FileSearch.Match::line).toList());
+        assertEquals("start " + needle + " first", hits.get(0).matches().get(0).snippet());
+        assertTrue(hits.get(0).matches().get(1).snippet().endsWith(needle + " across block1"),
+                hits.get(0).matches().get(1).snippet());
+        assertTrue(hits.get(0).matches().get(2).snippet().contains(needle),
+                hits.get(0).matches().get(2).snippet());
+        assertEquals("tail " + needle + " end", hits.get(0).matches().get(3).snippet());
+    }
+
+    @Test
+    void allMatchesWorksWithNonAsciiUtf8AndFallbackEncodings() throws Exception {
+        // Mix UTF-8 and windows-1252 after a >8 KiB ASCII header so both forms are tested in one file
+        write(root.resolve("mixed-all.txt"),
+                asciiHeader(),
+                "first caf\u00e9 line\r\n".getBytes(StandardCharsets.UTF_8),
+                "plain line\n".getBytes(StandardCharsets.US_ASCII),
+                "second CAF\u00c9 line\n".getBytes(CP1252),
+                "third caf\u00e9 and caf\u00e9".getBytes(StandardCharsets.UTF_8));
+
+        List<Hit> hits = search("caf\u00e9", false, true, FileSearch.UNLIMITED);
+        assertEquals(1, hits.size());
+        assertEquals(List.of(201, 203, 204), hits.get(0).matches().stream().map(FileSearch.Match::line).toList());
+        assertEquals("first caf\u00e9 line", hits.get(0).matches().get(0).snippet());
+        assertEquals("second CAF\u00c9 line", hits.get(0).matches().get(1).snippet());
+        assertEquals("third caf\u00e9 and caf\u00e9", hits.get(0).matches().get(2).snippet());
+    }
+
+    @Test
+    void regexLiteralExtractsOnlyGuaranteedLiterals() {
+        assertEquals("total instances: ", RegexLiteral.required("total instances: [0-9]+"));
+        assertEquals("ERROR ", RegexLiteral.required("^ERROR [0-9]+$"));
+        assertEquals("foo.bar", RegexLiteral.required("foo\\.bar\\d+"));
+        assertEquals("hello", RegexLiteral.required("(?:hello)\\s+world?"));
+        assertEquals("ab", RegexLiteral.required("abc?"));
+        assertEquals("ab", RegexLiteral.required("ab+c"));
+        assertEquals("foo", RegexLiteral.required("\\Qfoo\\E\\d+"));
+        // Unsafe / no guaranteed >=2 literal -> null
+        assertEquals(null, RegexLiteral.required("foo|bar"));
+        assertEquals(null, RegexLiteral.required("[0-9]{4}-[0-9]{2}"));
+        assertEquals(null, RegexLiteral.required("(?i)hello"));
+        assertEquals(null, RegexLiteral.required("(?x)hello world"));
+        assertEquals(null, RegexLiteral.required("(?:foo)?"));
+        assertEquals(null, RegexLiteral.required("a*b*"));
+        // a quantified group is there at least once, not exactly once between its neighbours
+        assertEquals("ab", RegexLiteral.required("x(ab)+y"));
+        assertEquals("ab", RegexLiteral.required("x(ab){2}y"));
+        assertEquals("cde", RegexLiteral.required("(ab)+cde"));
+    }
+
+    @Test
+    void regexPrefilterAndFallbackMatchAcrossBlockBoundariesAndAllMatches() throws Exception {
+        StringBuilder body = new StringBuilder();
+        body.append("2017-02-07 INFO start\r\n");
+        int line = 2;
+        int boundary = (1 << 20) - 32;
+        while (body.length() < boundary) {
+            body.append("filler line ").append(line++).append('\n');
+        }
+        int hit1 = line;
+        body.append("total instances: 2349 across block\r\n");
+        line++;
+        // False positive for required literal ("total instances: ") that must be rejected by regex
+        body.append("total instances: abcde not digits\n");
+        line++;
+        int hit2 = line;
+        body.append("TOTAL INSTANCES: 9999 tail");
+        Fixtures.file(root, "regexbig.txt", body.toString());
+
+        // Prefiltered regex, first match only
+        List<Hit> first = search("total instances: [0-9]+", true, false, FileSearch.UNLIMITED);
+        assertEquals(1, first.size());
+        assertEquals(hit1, first.get(0).line());
+        assertEquals("total instances: 2349 across block", first.get(0).snippet());
+
+        // Prefiltered regex, --all-matches
+        List<Hit> all = search("total instances: [0-9]+", true, true, FileSearch.UNLIMITED);
+        assertEquals(1, all.size());
+        assertEquals(List.of(hit1, hit2), all.get(0).matches().stream().map(FileSearch.Match::line).toList());
+
+        // Pure regex without literal (fastByteLines path), --all-matches
+        List<Hit> noLit = search("^[0-9]{4}-[0-9]{2}-[0-9]{2}", true, true, FileSearch.UNLIMITED);
+        assertEquals(1, noLit.size());
+        assertEquals(List.of(1), noLit.get(0).matches().stream().map(FileSearch.Match::line).toList());
+
+        // Inline flag regex (bypasses prefilter via fastByteLines)
+        List<Hit> inlineFlag = search("(?-i)TOTAL INSTANCES: [0-9]+", true, true, FileSearch.UNLIMITED);
+        assertEquals(1, inlineFlag.size());
+        assertEquals(List.of(hit2), inlineFlag.get(0).matches().stream().map(FileSearch.Match::line).toList());
+    }
+
+    private static List<Integer> lineNumbers(Hit hit) {
+        return hit.matches().stream().map(FileSearch.Match::line).toList();
+    }
+
+    @Test
+    void aGroupWithAQuantifierDoesNotMakeTheRegexPrefilterMissALine() throws Exception {
+        write(root.resolve("group.txt"), asciiHeader(), "see xababy here\n".getBytes(StandardCharsets.US_ASCII));
+
+        for (String regex : new String[] {"x(ab)+y", "x(ab){2}y"}) {
+            for (boolean all : new boolean[] {false, true}) {
+                List<Hit> hits = search(regex, true, all, FileSearch.UNLIMITED);
+                assertEquals(1, hits.size(), regex + " all=" + all);
+                assertEquals(201, hits.get(0).line(), regex + " all=" + all);
+            }
+        }
+    }
+
+    @Test
+    void aTextOrRegexLiteralLongerThanTheQuickPassLimitIsFoundInALargeFile() throws Exception {
+        String needle = "N" + "q".repeat(3000);
+        write(root.resolve("long-needle.txt"), asciiHeader(),
+                ("tail " + needle + " end\n").getBytes(StandardCharsets.US_ASCII));
+
+        for (boolean all : new boolean[] {false, true}) {
+            List<Hit> literal = search(needle, false, all, FileSearch.UNLIMITED);
+            assertEquals(1, literal.size(), "literal all=" + all);
+            assertEquals(201, literal.get(0).line(), "literal all=" + all);
+            List<Hit> regex = search(needle + "[0-9]*", true, all, FileSearch.UNLIMITED);
+            assertEquals(1, regex.size(), "regex all=" + all);
+            assertEquals(201, regex.get(0).line(), "regex all=" + all);
+        }
+    }
+
+    @Test
+    void regexMatchesAfterALineLongerThanTheScanBufferAreStillReported() throws Exception {
+        Fixtures.file(root, "huge-line.txt", "total 1\n" + "z".repeat(1_200_000) + "\ntotal 2\n");
+
+        // one regex with a literal to prefilter on, one without
+        for (String regex : new String[] {"total [0-9]", "^[a-z]+ [0-9]"}) {
+            List<Hit> hits = search(regex, true, true, FileSearch.UNLIMITED);
+            assertEquals(1, hits.size(), regex);
+            assertEquals(List.of(1, 3), lineNumbers(hits.get(0)), regex);
+        }
+    }
+
+    @Test
+    void aRegexMatchPastTheLineCapOfACandidateLineIsFound() throws Exception {
+        Fixtures.file(root, "long-line.txt", "total 1\n" + "z".repeat(70_000) + "total 2\n" + "tail\n");
+
+        List<Hit> hits = search("total [0-9]", true, true, FileSearch.UNLIMITED);
+        assertEquals(1, hits.size());
+        assertEquals(List.of(1, 2), lineNumbers(hits.get(0)));
+    }
+
+    @Test
     void accentedTextIsFoundInUtf8ByCaseFormAndTheLineAndSnippetAreReported() throws Exception {
         // "\u00e1rv\u00edzt\u0171r\u0151": the capital forms are other bytes of the same length
         String lower = "\u00e1rv\u00edzt\u0171r\u0151 t\u00fck\u00f6rf\u00far\u00f3g\u00e9p";

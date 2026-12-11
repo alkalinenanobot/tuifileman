@@ -37,10 +37,10 @@ final class LenientUtf8Reader extends Reader {
         this.bytes = ByteBuffer.allocate(BUFFER).flip();
     }
 
-    private LenientUtf8Reader(byte[] data, int length, char[] high) {
+    private LenientUtf8Reader(byte[] data, int offset, int length, char[] high) {
         this.in = null;
         this.high = high;
-        this.bytes = ByteBuffer.wrap(data, 0, length);
+        this.bytes = ByteBuffer.wrap(data, offset, length);
         this.eof = true;
     }
 
@@ -61,9 +61,17 @@ final class LenientUtf8Reader extends Reader {
 
     /** The first {@code length} bytes of {@code data} as text. */
     static String decode(byte[] data, int length, char[] high) {
+        return decode(data, 0, length, high);
+    }
+
+    /** {@code length} bytes of {@code data} starting at {@code offset} as text. */
+    static String decode(byte[] data, int offset, int length, char[] high) {
+        if (length <= 0) {
+            return "";
+        }
         char[] chars = new char[length]; // never more characters than bytes
         try {
-            int n = new LenientUtf8Reader(data, length, high).read(chars, 0, length);
+            int n = new LenientUtf8Reader(data, offset, length, high).read(chars, 0, length);
             return n <= 0 ? "" : new String(chars, 0, n);
         } catch (IOException e) {
             throw new java.io.UncheckedIOException(e); // there is no stream that could fail

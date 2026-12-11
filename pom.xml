@@ -5,7 +5,7 @@
     <modelVersion>4.0.0</modelVersion>
     <groupId>org.ds.tuifileman</groupId>
     <artifactId>tuifileman</artifactId>
-    <version>0.12.0</version>
+    <version>0.12.1</version>
     <name>tuifileman</name>
     <description>A two-panel terminal file manager with directory sync, file compare and multi-rename, plus a scriptable command line.</description>
     <url>https://github.com/alkalinenanobot/tuifileman</url>

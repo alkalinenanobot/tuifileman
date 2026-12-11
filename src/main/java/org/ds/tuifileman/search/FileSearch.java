@@ -12,6 +12,9 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.Reader;
 import java.io.SequenceInputStream;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.Charset;
@@ -67,6 +70,14 @@ public final class FileSearch {
     private static final int LINE_CAP = 64 * 1024;
     private static final int SNIPPET_BEFORE = 40;
     private static final int SNIPPET_AFTER = 160;
+    /** Bytes kept before a match start and after a match end so a snippet never needs a second read. */
+    private static final int CONTEXT_BEFORE = 512;
+    private static final int CONTEXT_AFTER = 1024;
+    private static final VarHandle LONG_LE =
+            MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final long NL_MASK = 0x0A0A0A0A0A0A0A0AL;
+    private static final long BIT7_MASK = 0x7F7F7F7F7F7F7F7FL;
+    private static final long HIGH_BITS = 0x8080808080808080L;
 
     /**
      * What to look for.
@@ -172,18 +183,20 @@ public final class FileSearch {
         this.textPattern = query.text().isEmpty() ? null
                 : Pattern.compile(query.text(), query.regex() ? caseFlags : caseFlags | Pattern.LITERAL);
         this.countsLines = query.allMatches() && textPattern != null;
-        // both quick passes look for literal text; characters outside the basic plane are matched as one by the
-        // regular expression, not by the quick pass
-        this.quickText = query.text().isEmpty() || query.regex()
-                || query.text().chars().anyMatch(c -> Character.isSurrogate((char) c))
-                ? null : new QuickText(query.text(), query.matchCase());
+        // both quick passes look for literal text (for regexes, a required literal substring extracted safely);
+        // characters outside the basic plane are matched as one by the regular expression, not by the quick pass
+        String quickLiteral = query.text().isEmpty() ? null
+                : query.regex() ? RegexLiteral.required(query.text()) : query.text();
+        this.quickText = quickLiteral == null
+                || quickLiteral.chars().anyMatch(c -> Character.isSurrogate((char) c))
+                ? null : new QuickText(quickLiteral, query.matchCase());
         this.fallback = FallbackEncoding.get();
         this.fallbackHigh = LenientUtf8Reader.table(fallback);
         // a file read as UTF-8 may have bytes of the fallback charset mixed in: one scan looks for both forms
-        this.byteQuick = query.regex() ? null
-                : ByteQuick.of(query.text(), query.matchCase(), StandardCharsets.UTF_8, fallback);
+        this.byteQuick = quickLiteral == null ? null
+                : ByteQuick.of(quickLiteral, query.matchCase(), StandardCharsets.UTF_8, fallback);
         this.fallbackQuick = byteQuick == null || byteQuick.ascii ? null
-                : ByteQuick.of(query.text(), query.matchCase(), fallback);
+                : ByteQuick.of(quickLiteral, query.matchCase(), fallback);
     }
 
     /** Whether a file name matches any of the patterns of the list; see {@link Query#names}. */
@@ -521,17 +534,27 @@ public final class FileSearch {
             ByteQuick scan = byteQuick == null || charset == StandardCharsets.UTF_16 ? null
                     : byteQuick.ascii || charset == StandardCharsets.UTF_8 ? byteQuick : fallbackQuick;
             if (scan != null) {
+                if (query.regex()) {
+                    return regexByteMatches(head, in, scan, charset);
+                }
+                if (query.allMatches()) {
+                    return allByteMatches(head, in, scan, charset);
+                }
                 long at = scan.indexOf(new SequenceInputStream(new ByteArrayInputStream(head), in), this);
                 if (at < 0) {
                     return List.of();
                 }
-                Match hit = query.allMatches() ? null : lineAt(file, at, charset);
+                Match hit = lineAt(file, at, charset);
                 if (hit != null) {
                     return List.of(hit);
                 }
-            } else if (quickText != null && !mayContain(
-                    textReader(new SequenceInputStream(new ByteArrayInputStream(head), in), charset))) {
-                return List.of();
+            } else if (quickText != null) {
+                // the quick pass reads the stream to its end: the line pass below starts over on a fresh one
+                if (!mayContain(textReader(new SequenceInputStream(new ByteArrayInputStream(head), in), charset))) {
+                    return List.of();
+                }
+            } else if (charset != StandardCharsets.UTF_16) {
+                return fastByteLines(head, in, charset);
             }
         } catch (IOException | RuntimeException e) {
             return List.of();
@@ -544,6 +567,478 @@ public final class FileSearch {
         } catch (IOException | RuntimeException e) {
             return List.of();
         }
+    }
+
+    /**
+     * Single-pass byte-level scan for {@link Query#allMatches}: streams the file once in 1 MiB blocks with
+     * {@link ByteQuick}, counts newlines with SWAR between hits, and decodes only a narrow window around each hit.
+     */
+    private List<Match> allByteMatches(byte[] head, InputStream in, ByteQuick scan, Charset charset)
+            throws IOException {
+        byte[] buf = ByteQuick.buffer();
+        System.arraycopy(head, 0, buf, 0, head.length);
+        int have = head.length;
+        boolean eof = head.length < SNIFF;
+        long bufStart = 0;
+        int line = 1;
+        int counted = 0;
+        int lastMatchedLine = 0;
+        int scanFrom = scan.shortest - 1;
+        int keepBefore = (scan.longest - 1) + CONTEXT_BEFORE;
+        Matcher matcher = textPattern.matcher("");
+        StringBuilder lineBuf = new StringBuilder();
+        List<Match> matches = new ArrayList<>();
+        while (!cancelled) {
+            while (!eof && have < BYTE_CHUNK) {
+                int n = in.read(buf, have, buf.length - have);
+                if (n < 0) {
+                    eof = true;
+                } else {
+                    have += n;
+                }
+            }
+            if (cancelled) {
+                break;
+            }
+            int scanEnd = eof ? have : have - CONTEXT_AFTER;
+            while (scanFrom < scanEnd && !cancelled) {
+                long found = scan.find(buf, scanFrom, scanEnd);
+                if (found < 0) {
+                    break;
+                }
+                int at = (int) (found >>> 32);
+                int end = (int) found;
+                if (at > counted) {
+                    line += countNewlines(buf, counted, at);
+                    counted = at;
+                }
+                if (line == lastMatchedLine) {
+                    int nl = findNewline(buf, end + 1, have);
+                    if (nl >= 0) {
+                        line++;
+                        counted = nl + 1;
+                        scanFrom = nl + 1 + (scan.shortest - 1);
+                    } else {
+                        counted = have;
+                        scanFrom = have;
+                        break;
+                    }
+                    continue;
+                }
+                // Find line boundaries within the context window around [at..end].
+                int minStart = Math.max(0, at - CONTEXT_BEFORE);
+                int winStart = minStart;
+                boolean truncatedStart = !(bufStart == 0 && minStart == 0);
+                for (int p = at - 1; p >= minStart; p--) {
+                    if (buf[p] == '\n') {
+                        winStart = p + 1;
+                        truncatedStart = false;
+                        break;
+                    }
+                }
+                if (truncatedStart && charset == StandardCharsets.UTF_8) {
+                    int limit = Math.min(at, winStart + 3);
+                    while (winStart < limit && (buf[winStart] & 0xC0) == 0x80) {
+                        winStart++;
+                    }
+                }
+                int maxEnd = Math.min(have, end + 1 + CONTEXT_AFTER);
+                int eolPos = findNewline(buf, end + 1, maxEnd);
+                int winEnd = eolPos >= 0 ? eolPos : maxEnd;
+                if (eolPos >= 0 && winEnd > winStart && buf[winEnd - 1] == '\r') {
+                    winEnd--;
+                } else if (eolPos < 0 && winEnd > end + 1 && charset == StandardCharsets.UTF_8) {
+                    // Do not cut a multi-byte UTF-8 sequence at the end of a truncated window.
+                    int back = Math.min(3, winEnd - (end + 1));
+                    for (int k = 1; k <= back; k++) {
+                        int b = buf[winEnd - k] & 0xFF;
+                        if ((b & 0xC0) != 0x80) {
+                            int expected = (b & 0xE0) == 0xC0 ? 2 : (b & 0xF0) == 0xE0 ? 3 : (b & 0xF8) == 0xF0 ? 4 : 1;
+                            if (expected > k) {
+                                winEnd -= k;
+                            }
+                            break;
+                        }
+                    }
+                }
+                String decoded = charset == StandardCharsets.UTF_8
+                        ? LenientUtf8Reader.decode(buf, winStart, winEnd - winStart, fallbackHigh)
+                        : new String(buf, winStart, winEnd - winStart, charset);
+                lineBuf.setLength(0);
+                lineBuf.append(decoded);
+                Match match = matchLine(matcher, lineBuf, line);
+                if (match != null) {
+                    if (!reserve()) {
+                        return matches;
+                    }
+                    matches.add(match);
+                    lastMatchedLine = line;
+                    int nl = eolPos >= 0 ? eolPos : findNewline(buf, maxEnd, have);
+                    if (nl >= 0) {
+                        line++;
+                        counted = nl + 1;
+                        scanFrom = nl + 1 + (scan.shortest - 1);
+                    } else {
+                        counted = have;
+                        scanFrom = have;
+                        break;
+                    }
+                } else {
+                    scanFrom = end + 1;
+                }
+            }
+            if (eof) {
+                break;
+            }
+            int drop = Math.max(0, scanEnd - keepBefore);
+            if (drop > counted) {
+                line += countNewlines(buf, counted, drop);
+                counted = drop;
+            }
+            int keep = have - drop;
+            System.arraycopy(buf, drop, buf, 0, keep);
+            bufStart += drop;
+            have = keep;
+            counted -= drop;
+            scanFrom = Math.max(Math.max(scanFrom, scanEnd) - drop, scan.shortest - 1);
+        }
+        return matches;
+    }
+
+    /**
+     * Hands a file over to the line pass from the start of line {@code number}: the first bytes of that line and of
+     * the rest of the file are {@code buf[from..to)}, the remainder is still in {@code in}. {@code matches} holds
+     * those of the lines before it.
+     */
+    private List<Match> continueWithLines(byte[] buf, int from, int to, InputStream in, Charset charset,
+                                          int number, List<Match> matches) throws IOException {
+        InputStream rest = new SequenceInputStream(new ByteArrayInputStream(buf, from, to - from), in);
+        try (Reader reader = textReader(rest, charset)) {
+            return matchingLines(reader, number, matches);
+        }
+    }
+
+    /**
+     * Single-pass byte-level prefiltered scan for {@code --regex} queries that have a required literal substring.
+     * Only lines containing a literal hit are decoded in full and verified with {@link #textPattern}. A candidate
+     * line of {@link #LINE_CAP} bytes or more, and a line longer than the buffer, are matched in pieces by the line
+     * pass ({@link #matchingLines}), which goes on from the start of that line.
+     */
+    private List<Match> regexByteMatches(byte[] head, InputStream in, ByteQuick scan, Charset charset)
+            throws IOException {
+        byte[] buf = ByteQuick.buffer();
+        System.arraycopy(head, 0, buf, 0, head.length);
+        int have = head.length;
+        boolean eof = head.length < SNIFF;
+        int line = 1;
+        int counted = 0;
+        int lastCheckedLine = 0;
+        int scanFrom = scan.shortest - 1;
+        Matcher matcher = textPattern.matcher("");
+        StringBuilder lineBuf = new StringBuilder();
+        List<Match> matches = new ArrayList<>();
+        while (!cancelled) {
+            while (!eof && have < BYTE_CHUNK) {
+                int n = in.read(buf, have, buf.length - have);
+                if (n < 0) {
+                    eof = true;
+                } else {
+                    have += n;
+                }
+            }
+            if (cancelled) {
+                break;
+            }
+            // Keep the last incomplete line in the buffer until we see its '\n' (or EOF) so regex sees whole lines.
+            int scanEnd;
+            if (eof) {
+                scanEnd = have;
+            } else {
+                int lastNl = lastNewline(buf, 0, have);
+                if (lastNl < 0) {
+                    // a single line is longer than the 1 MiB buffer: the line pass goes on from its start
+                    return continueWithLines(buf, 0, have, in, charset, line, matches);
+                }
+                scanEnd = lastNl + 1;
+            }
+            while (scanFrom < scanEnd && !cancelled) {
+                long found = scan.find(buf, scanFrom, scanEnd);
+                if (found < 0) {
+                    break;
+                }
+                int at = (int) (found >>> 32);
+                int end = (int) found;
+                if (at > counted) {
+                    line += countNewlines(buf, counted, at);
+                    counted = at;
+                }
+                int nl = findNewline(buf, end + 1, scanEnd);
+                int lineEnd = nl >= 0 ? nl : scanEnd;
+                if (line != lastCheckedLine) {
+                    lastCheckedLine = line;
+                    int lineStart = lastNewline(buf, 0, at) + 1;
+                    int contentEnd = lineEnd > lineStart && buf[lineEnd - 1] == '\r' ? lineEnd - 1 : lineEnd;
+                    if (contentEnd - lineStart >= LINE_CAP) {
+                        // a line this long is matched in pieces: the line pass goes on from its start
+                        return continueWithLines(buf, lineStart, have, in, charset, line, matches);
+                    }
+                    decodeLineInto(buf, lineStart, contentEnd, charset, lineBuf);
+                    Match match = matchLine(matcher, lineBuf, line);
+                    if (match != null) {
+                        if (!query.allMatches()) {
+                            matches.add(match);
+                            return matches;
+                        }
+                        if (!reserve()) {
+                            return matches;
+                        }
+                        matches.add(match);
+                    }
+                }
+                if (nl >= 0) {
+                    line++;
+                    counted = nl + 1;
+                    scanFrom = nl + 1 + (scan.shortest - 1);
+                } else {
+                    counted = scanEnd;
+                    scanFrom = scanEnd;
+                    break;
+                }
+            }
+            if (eof) {
+                break;
+            }
+            if (scanEnd > counted) {
+                line += countNewlines(buf, counted, scanEnd);
+                counted = scanEnd;
+            }
+            int keep = have - scanEnd;
+            if (keep > 0) {
+                System.arraycopy(buf, scanEnd, buf, 0, keep);
+            }
+            have = keep;
+            counted = 0;
+            scanFrom = scan.shortest - 1;
+        }
+        return matches;
+    }
+
+    /**
+     * Fast byte-buffered line scan for UTF-8 and single-byte fallback files when no literal prefilter applies (e.g.
+     * pure regexes like {@code [0-9]{4}-[0-9]{2}}). Avoids per-char {@code LenientUtf8Reader} + {@code StringBuilder}
+     * copying by slicing lines directly in a 1 MiB byte buffer with SWAR {@link #findNewline} and matching pure-ASCII
+     * lines zero-copy via a {@link CharSequence} view over the byte buffer. A line of {@link #LINE_CAP} bytes or more,
+     * and a line longer than the buffer, are matched in pieces by the line pass ({@link #matchingLines}), which goes
+     * on from the start of that line.
+     */
+    private List<Match> fastByteLines(byte[] head, InputStream in, Charset charset) throws IOException {
+        byte[] buf = ByteQuick.buffer();
+        System.arraycopy(head, 0, buf, 0, head.length);
+        int have = head.length;
+        boolean eof = head.length < SNIFF;
+        int line = 1;
+        Matcher matcher = textPattern.matcher("");
+        AsciiSlice asciiSlice = new AsciiSlice(buf);
+        StringBuilder lineBuf = new StringBuilder();
+        List<Match> matches = new ArrayList<>(1);
+        while (!cancelled) {
+            while (!eof && have < BYTE_CHUNK) {
+                int n = in.read(buf, have, buf.length - have);
+                if (n < 0) {
+                    eof = true;
+                } else {
+                    have += n;
+                }
+            }
+            if (cancelled) {
+                break;
+            }
+            int pos = 0;
+            while (pos < have && !cancelled) {
+                int nl = findNewline(buf, pos, have);
+                if (nl < 0) {
+                    if (!eof) {
+                        if (pos == 0) {
+                            // a line longer than the buffer: the line pass goes on from its start
+                            return continueWithLines(buf, 0, have, in, charset, line, matches);
+                        }
+                        break;
+                    }
+                    // Final line without trailing newline
+                    int contentEnd = have;
+                    if (contentEnd - pos >= LINE_CAP) {
+                        return continueWithLines(buf, pos, have, in, charset, line, matches);
+                    }
+                    if (!matchByteLine(buf, pos, contentEnd, charset, matcher, asciiSlice, lineBuf, line, matches)) {
+                        return matches;
+                    }
+                    pos = have;
+                    break;
+                }
+                int contentEnd = nl > pos && buf[nl - 1] == '\r' ? nl - 1 : nl;
+                if (contentEnd - pos >= LINE_CAP) {
+                    return continueWithLines(buf, pos, have, in, charset, line, matches);
+                }
+                if (!matchByteLine(buf, pos, contentEnd, charset, matcher, asciiSlice, lineBuf, line, matches)) {
+                    return matches;
+                }
+                line++;
+                pos = nl + 1;
+            }
+            if (eof) {
+                break;
+            }
+            int keep = have - pos;
+            if (keep > 0) {
+                System.arraycopy(buf, pos, buf, 0, keep);
+            }
+            have = keep;
+        }
+        return matches;
+    }
+
+    private boolean matchByteLine(byte[] buf, int start, int end, Charset charset, Matcher matcher,
+                                  AsciiSlice asciiSlice, StringBuilder lineBuf, int line, List<Match> matches) {
+        CharSequence seq;
+        if (isAscii(buf, start, end)) {
+            asciiSlice.set(start, end - start);
+            seq = asciiSlice;
+        } else {
+            decodeLineInto(buf, start, end, charset, lineBuf);
+            seq = lineBuf;
+        }
+        Match match = matchLine(matcher, seq, line);
+        if (match == null) {
+            return true;
+        }
+        if (!query.allMatches()) {
+            matches.add(match);
+            return false;
+        }
+        if (!reserve()) {
+            return false;
+        }
+        matches.add(match);
+        return true;
+    }
+
+    private void decodeLineInto(byte[] buf, int start, int end, Charset charset, StringBuilder out) {
+        out.setLength(0);
+        int len = end - start;
+        if (len <= 0) {
+            return;
+        }
+        if (isAscii(buf, start, end)) {
+            out.ensureCapacity(len);
+            for (int i = start; i < end; i++) {
+                out.append((char) buf[i]);
+            }
+            return;
+        }
+        String decoded = charset == StandardCharsets.UTF_8
+                ? LenientUtf8Reader.decode(buf, start, len, fallbackHigh)
+                : new String(buf, start, len, charset);
+        out.append(decoded);
+    }
+
+    /** True when every byte in {@code buf[from..to)} is 7-bit ASCII (high bit clear), checked 8 bytes at a time. */
+    private static boolean isAscii(byte[] buf, int from, int to) {
+        int i = from;
+        int limit = to - 7;
+        for (; i < limit; i += 8) {
+            if (((long) LONG_LE.get(buf, i) & HIGH_BITS) != 0) {
+                return false;
+            }
+        }
+        for (; i < to; i++) {
+            if (buf[i] < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Index of the last {@code '\n'} in {@code buf[from..to)}, or {@code from - 1}. */
+    private static int lastNewline(byte[] buf, int from, int to) {
+        for (int i = to - 1; i >= from; i--) {
+            if (buf[i] == '\n') {
+                return i;
+            }
+        }
+        return from - 1;
+    }
+
+    /** Reusable zero-allocation {@link CharSequence} view over a pure-ASCII slice of a {@code byte[]}. */
+    private static final class AsciiSlice implements CharSequence {
+        private final byte[] buf;
+        private int off;
+        private int len;
+
+        AsciiSlice(byte[] buf) {
+            this.buf = buf;
+        }
+
+        void set(int off, int len) {
+            this.off = off;
+            this.len = len;
+        }
+
+        @Override
+        public int length() {
+            return len;
+        }
+
+        @Override
+        public char charAt(int index) {
+            return (char) (buf[off + index] & 0xFF);
+        }
+
+        @Override
+        public CharSequence subSequence(int start, int end) {
+            return new String(buf, off + start, end - start, StandardCharsets.ISO_8859_1);
+        }
+
+        @Override
+        public String toString() {
+            return new String(buf, off, len, StandardCharsets.ISO_8859_1);
+        }
+    }
+
+    /** Counts {@code '\n'} bytes in {@code buf[from..to)} using 8-byte borrow-free SWAR. */
+    private static int countNewlines(byte[] buf, int from, int to) {
+        int count = 0;
+        int i = from;
+        int limit = to - 7;
+        for (; i < limit; i += 8) {
+            long x = (long) LONG_LE.get(buf, i) ^ NL_MASK;
+            long eq = ~(((x & BIT7_MASK) + BIT7_MASK) | x) & HIGH_BITS;
+            count += Long.bitCount(eq);
+        }
+        for (; i < to; i++) {
+            if (buf[i] == '\n') {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /** Index of the first {@code '\n'} in {@code buf[from..to)}, or -1. */
+    private static int findNewline(byte[] buf, int from, int to) {
+        int i = from;
+        int limit = to - 7;
+        for (; i < limit; i += 8) {
+            long x = (long) LONG_LE.get(buf, i) ^ NL_MASK;
+            long eq = ~(((x & BIT7_MASK) + BIT7_MASK) | x) & HIGH_BITS;
+            if (eq != 0) {
+                return i + (Long.numberOfTrailingZeros(eq) >>> 3);
+            }
+        }
+        for (; i < to; i++) {
+            if (buf[i] == '\n') {
+                return i;
+            }
+        }
+        return -1;
     }
 
     /**
@@ -565,10 +1060,11 @@ public final class FileSearch {
                 if (read <= 0) {
                     return null;
                 }
-                for (int i = 0; i < read; i++) {
+                line += countNewlines(buf, 0, read);
+                for (int i = read - 1; i >= 0; i--) {
                     if (buf[i] == '\n') {
-                        line++;
                         lineStart = position + i + 1;
+                        break;
                     }
                 }
                 position += read;
@@ -617,19 +1113,40 @@ public final class FileSearch {
      * read of that file, so the sets are kept exact for everything but such oddities.
      */
     private static final class ByteQuick {
-        private static final ThreadLocal<byte[]> BUFFERS = ThreadLocal.withInitial(() -> new byte[BYTE_CHUNK + 4096]);
+        private static final ThreadLocal<byte[]> BUFFERS = ThreadLocal.withInitial(() -> new byte[BYTE_CHUNK + 8192]);
         private static final int MAX_BYTES = 2048;
 
         /** The text is ASCII: one form, valid for UTF-8 and the fallback charset alike. */
         final boolean ascii;
         /** The forms looked for: per form one byte set per byte. */
         private final boolean[][][] patterns;
-        private final int shortest;
-        private final int longest;
+        /** Fast flat representation when {@link #ascii} is true. */
+        private final byte[] asciiLower;
+        private final byte[] asciiUpper;
+        final int shortest;
+        final int longest;
         private final int[] shift = new int[256];
 
         private ByteQuick(String text, boolean matchCase, boolean ascii, Charset[] charsets) {
             this.ascii = ascii;
+            if (ascii) {
+                int n = text.length();
+                this.asciiLower = new byte[n];
+                this.asciiUpper = new byte[n];
+                for (int i = 0; i < n; i++) {
+                    char c = text.charAt(i);
+                    if (!matchCase && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) {
+                        this.asciiLower[i] = (byte) (c | 0x20);
+                        this.asciiUpper[i] = (byte) (c & ~0x20);
+                    } else {
+                        this.asciiLower[i] = (byte) c;
+                        this.asciiUpper[i] = (byte) c;
+                    }
+                }
+            } else {
+                this.asciiLower = null;
+                this.asciiUpper = null;
+            }
             patterns = new boolean[ascii ? 1 : charsets.length][][];
             int lo = Integer.MAX_VALUE;
             int hi = 0;
@@ -760,6 +1277,18 @@ public final class FileSearch {
 
         /** Start of the first match ending at {@code from} or later, or -1. */
         private int indexIn(byte[] buf, int from, int length) {
+            long found = find(buf, from, length);
+            return found < 0 ? -1 : (int) (found >>> 32);
+        }
+
+        /**
+         * First match ending at {@code from} or later, packed as {@code ((long) start << 32) | end} (inclusive end),
+         * or -1.
+         */
+        long find(byte[] buf, int from, int length) {
+            if (ascii) {
+                return findAscii(buf, from, length);
+            }
             boolean[][][] patterns = this.patterns;
             int[] shift = this.shift;
             for (int i = from; i < length; ) {
@@ -774,13 +1303,42 @@ public final class FileSearch {
                             k--;
                         }
                         if (j < 0) {
-                            return k + 1;
+                            return ((long) (k + 1) << 32) | i;
                         }
                     }
                 }
                 i += shift[c];
             }
-            return -1;
+            return -1L;
+        }
+
+        private long findAscii(byte[] buf, int from, int length) {
+            byte[] lo = this.asciiLower;
+            byte[] hi = this.asciiUpper;
+            int last = lo.length - 1;
+            int lastLo = lo[last] & 0xFF;
+            int lastHi = hi[last] & 0xFF;
+            int[] shift = this.shift;
+            for (int i = from; i < length; ) {
+                int c = buf[i] & 0xFF;
+                if (c == lastLo || c == lastHi) {
+                    int j = last - 1;
+                    int k = i - 1;
+                    while (j >= 0) {
+                        byte b = buf[k];
+                        if (b != lo[j] && b != hi[j]) {
+                            break;
+                        }
+                        j--;
+                        k--;
+                    }
+                    if (j < 0) {
+                        return ((long) (k + 1) << 32) | i;
+                    }
+                }
+                i += shift[c];
+            }
+            return -1L;
         }
     }
 
@@ -864,13 +1422,19 @@ public final class FileSearch {
      * {@link Query#maxHits}; the lines found until the limit or a cancel are kept).
      */
     private List<Match> matchingLines(Reader reader) throws IOException {
+        return matchingLines(reader, 1, new ArrayList<>(1));
+    }
+
+    /**
+     * The line pass over {@code reader}, whose first line is line {@code number}; the matches are added to
+     * {@code matches}, which already holds those of the lines before it.
+     */
+    private List<Match> matchingLines(Reader reader, int number, List<Match> matches) throws IOException {
         Matcher matcher = textPattern.matcher("");
         // pieces of a long line overlap so that a literal match is not cut; a regex match has no known length
         int carry = query.regex() ? 0 : query.text().length() - 1;
-        List<Match> matches = new ArrayList<>(1);
         StringBuilder line = new StringBuilder();
         char[] chunk = new char[CHUNK];
-        int number = 1;
         int read;
         while ((read = reader.read(chunk)) > 0 && !cancelled) {
             for (int i = 0; i < read; i++) {
@@ -923,7 +1487,7 @@ public final class FileSearch {
         return true;
     }
 
-    private static Match matchLine(Matcher matcher, StringBuilder line, int number) {
+    private static Match matchLine(Matcher matcher, CharSequence line, int number) {
         matcher.reset(line);
         if (!matcher.find()) {
             return null;
