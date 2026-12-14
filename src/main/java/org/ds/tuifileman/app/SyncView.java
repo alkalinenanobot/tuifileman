@@ -130,6 +130,7 @@ final class SyncView {
                 continue;
             }
             message = "";
+            pollScan(); // a scan that ended after the last draw: the key must act on its items
             Result result = handle(key);
             if (result != null) {
                 return result;
@@ -322,6 +323,11 @@ final class SyncView {
             case ArrowRight -> choose(Action.TO_RIGHT);
             case ArrowLeft -> choose(Action.TO_LEFT);
             case Delete -> chooseDelete();
+            case F3 -> {
+                if (key.isCtrlDown()) {
+                    compareCurrent();
+                }
+            }
             case Enter, F5 -> {
                 return execute();
             }
@@ -466,6 +472,30 @@ final class SyncView {
         message = text;
     }
 
+    /**
+     * Ctrl+F3: the file compare of the main panels on the two sides of the item under the cursor; an item that
+     * exists on one side only opens in the viewer (F3).
+     */
+    private void compareCurrent() {
+        Item item = current();
+        if (item == null) {
+            return;
+        }
+        Path left = leftRoot.resolve(item.relative());
+        Path right = rightRoot.resolve(item.relative());
+        if (item.left() == null || item.right() == null) {
+            Side side = item.left() != null ? item.left() : item.right();
+            message = side.directory() ? "View: " + item.relative() + " is a directory"
+                    : org.ds.tuifileman.view.FileView.show(screen, theme, item.left() != null ? left : right);
+        } else if (item.left().directory() && item.right().directory()) {
+            message = "Compare: these are directories";
+        } else if (item.left().directory() || item.right().directory()) {
+            message = "Compare: cannot compare a file with a directory";
+        } else {
+            message = org.ds.tuifileman.compare.CompareView.show(screen, theme, left, right);
+        }
+    }
+
     private Result execute() {
         if (copyCount() + deletions == 0) {
             message = "Nothing to do - choose actions first";
@@ -538,7 +568,7 @@ final class SyncView {
                 + "   G gitignore: " + (gitignore ? "on" : "off") + "   I ignored: " + (showIgnored ? "on" : "off")
                 + "   1 merge  2 mirror \u2192  3 mirror \u2190  0 clear", theme.text(), theme.appBackground());
         cell(g, 0, h - 1, w, " Left/Right set direction   Space default   Del delete one-sided item"
-                + "   Enter/F5 run   Esc close", theme.muted(), theme.appBackground());
+                + "   Ctrl+F3 compare   Enter/F5 run   Esc close", theme.muted(), theme.appBackground());
     }
 
     private void drawRows(TextGraphics g, int w, int h, int half, int rightX, int rightW) {

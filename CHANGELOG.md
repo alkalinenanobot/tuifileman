@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.13.0
+
+- Directory sync (`Ctrl+F9`): `Ctrl+F3` compares the two files of the item under the cursor in the file compare view;
+  a file that exists on one side only opens in the viewer.
+- The first `Ctrl+F3`, `Alt+F3` or `Shift+F3` after the start is no longer lost. Lanterna took it for a cursor position
+  report (`ESC [ 1 ; 5 R` looks like one) and dropped it once.
+
 ## 0.12.1
 
 - Find: faster text search in large files. `--all-matches` is one pass over the file that counts line ends eight bytes

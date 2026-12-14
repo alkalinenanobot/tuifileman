@@ -136,6 +136,7 @@ public final class App {
             stream.getInputDecoder().addProfile(enterKeys(terminal instanceof UnixTty));
             stream.getInputDecoder().addProfile(SgrMousePattern.PROFILE);
             stream.getInputDecoder().addProfile(org.ds.tuifileman.view.CellSize.PROFILE);
+            ModifiedF3.install(stream.getInputDecoder());
         }
         return terminal;
     }
