@@ -180,23 +180,99 @@ public final class FileSearch {
         this.query = query;
         this.nameFilter = nameFilter(query.names());
         int caseFlags = query.matchCase() ? 0 : Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
+        String regexText = query.regex() ? RegexLiteral.stripWildcards(query.text()) : query.text();
         this.textPattern = query.text().isEmpty() ? null
-                : Pattern.compile(query.text(), query.regex() ? caseFlags : caseFlags | Pattern.LITERAL);
+                : Pattern.compile(regexText, query.regex() ? caseFlags : caseFlags | Pattern.LITERAL);
         this.countsLines = query.allMatches() && textPattern != null;
-        // both quick passes look for literal text (for regexes, a required literal substring extracted safely);
+        // both quick passes look for literal text (for regexes, required literal(s) extracted safely);
         // characters outside the basic plane are matched as one by the regular expression, not by the quick pass
-        String quickLiteral = query.text().isEmpty() ? null
-                : query.regex() ? RegexLiteral.required(query.text()) : query.text();
-        this.quickText = quickLiteral == null
-                || quickLiteral.chars().anyMatch(c -> Character.isSurrogate((char) c))
-                ? null : new QuickText(quickLiteral, query.matchCase());
+        List<String> quickLiterals;
+        boolean quickMatchCase;
+        if (query.text().isEmpty()) {
+            quickLiterals = List.of();
+            quickMatchCase = query.matchCase();
+        } else if (query.regex()) {
+            RegexLiteral.Plan plan = RegexLiteral.plan(regexText);
+            quickLiterals = plan == null ? List.of() : plan.literals();
+            quickMatchCase = query.matchCase() && (plan == null || !plan.ignoreCase());
+        } else {
+            quickLiterals = List.of(query.text());
+            quickMatchCase = query.matchCase();
+        }
+        this.quickText = quickLiterals.size() == 1
+                && quickLiterals.get(0).chars().noneMatch(c -> Character.isSurrogate((char) c))
+                ? new QuickText(quickLiterals.get(0), quickMatchCase) : null;
         this.fallback = FallbackEncoding.get();
         this.fallbackHigh = LenientUtf8Reader.table(fallback);
-        // a file read as UTF-8 may have bytes of the fallback charset mixed in: one scan looks for both forms
-        this.byteQuick = quickLiteral == null ? null
-                : ByteQuick.of(quickLiteral, query.matchCase(), StandardCharsets.UTF_8, fallback);
-        this.fallbackQuick = byteQuick == null || byteQuick.ascii ? null
-                : ByteQuick.of(quickLiteral, query.matchCase(), fallback);
+        // a file read as UTF-8 may have bytes of the fallback charset mixed in: one scan looks for all forms.
+        // For regex prefiltering, a literal with 2+ non-ASCII chars could match a mixed UTF-8/fallback sequence
+        // within the literal itself, so narrow it to its longest ASCII run (>= 2) or skip the UTF-8 byte scan.
+        List<String> utf8Literals = query.regex() ? safeForLenientUtf8(quickLiterals) : quickLiterals;
+        this.byteQuick = utf8Literals.isEmpty() ? null
+                : ByteQuick.of(utf8Literals, quickMatchCase, StandardCharsets.UTF_8, fallback);
+        this.fallbackQuick = quickLiterals.isEmpty() || (byteQuick != null && byteQuick.ascii) ? null
+                : ByteQuick.of(quickLiterals, quickMatchCase, fallback);
+    }
+
+    /**
+     * Makes regex prefilter literals sound for {@link LenientUtf8Reader}, which can decode one character as UTF-8
+     * and a neighbouring character as a fallback byte within the same literal. Any literal with at most one non-ASCII
+     * character is covered by whole-literal UTF-8/fallback forms; one with two or more is narrowed to its longest
+     * ASCII run (length &gt;= 2), or the UTF-8 byte scan is skipped altogether when no such run exists.
+     */
+    private static List<String> safeForLenientUtf8(List<String> literals) {
+        if (literals.isEmpty()) {
+            return literals;
+        }
+        List<String> out = null;
+        for (int idx = 0; idx < literals.size(); idx++) {
+            String lit = literals.get(idx);
+            int nonAscii = 0;
+            for (int i = 0; i < lit.length(); i++) {
+                if (lit.charAt(i) >= 128) {
+                    nonAscii++;
+                }
+            }
+            if (nonAscii < 2) {
+                if (out != null) {
+                    out.add(lit);
+                }
+                continue;
+            }
+            String asciiRun = longestAsciiRun(lit);
+            if (asciiRun == null) {
+                return List.of();
+            }
+            if (out == null) {
+                out = new ArrayList<>(literals.size());
+                for (int j = 0; j < idx; j++) {
+                    out.add(literals.get(j));
+                }
+            }
+            out.add(asciiRun);
+        }
+        return out == null ? literals : out;
+    }
+
+    private static String longestAsciiRun(String s) {
+        int bestStart = -1;
+        int bestLen = 0;
+        int runStart = -1;
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) < 128) {
+                if (runStart < 0) {
+                    runStart = i;
+                }
+                int len = i - runStart + 1;
+                if (len > bestLen) {
+                    bestLen = len;
+                    bestStart = runStart;
+                }
+            } else {
+                runStart = -1;
+            }
+        }
+        return bestLen >= 2 ? s.substring(bestStart, bestStart + bestLen) : null;
     }
 
     /** Whether a file name matches any of the patterns of the list; see {@link Query#names}. */
@@ -531,8 +607,9 @@ public final class FileSearch {
             }
             // Most files do not contain the text at all, and a pass that only asks "is it there" is far faster than
             // the line by line pass below, which is only needed for the line number and the snippet.
-            ByteQuick scan = byteQuick == null || charset == StandardCharsets.UTF_16 ? null
-                    : byteQuick.ascii || charset == StandardCharsets.UTF_8 ? byteQuick : fallbackQuick;
+            ByteQuick scan = charset == StandardCharsets.UTF_16 ? null
+                    : charset == StandardCharsets.UTF_8 ? byteQuick
+                    : byteQuick != null && byteQuick.ascii ? byteQuick : fallbackQuick;
             if (scan != null) {
                 if (query.regex()) {
                     return regexByteMatches(head, in, scan, charset);
@@ -777,7 +854,7 @@ public final class FileSearch {
                 if (line != lastCheckedLine) {
                     lastCheckedLine = line;
                     int lineStart = lastNewline(buf, 0, at) + 1;
-                    int contentEnd = lineEnd > lineStart && buf[lineEnd - 1] == '\r' ? lineEnd - 1 : lineEnd;
+                    int contentEnd = nl >= 0 && lineEnd > lineStart && buf[lineEnd - 1] == '\r' ? lineEnd - 1 : lineEnd;
                     if (contentEnd - lineStart >= LINE_CAP) {
                         // a line this long is matched in pieces: the line pass goes on from its start
                         return continueWithLines(buf, lineStart, have, in, charset, line, matches);
@@ -1116,62 +1193,197 @@ public final class FileSearch {
         private static final ThreadLocal<byte[]> BUFFERS = ThreadLocal.withInitial(() -> new byte[BYTE_CHUNK + 8192]);
         private static final int MAX_BYTES = 2048;
 
-        /** The text is ASCII: one form, valid for UTF-8 and the fallback charset alike. */
+        /** Every literal is ASCII: same bytes in UTF-8 and the fallback charset. */
         final boolean ascii;
-        /** The forms looked for: per form one byte set per byte. */
+        /** Non-ASCII forms: per (literal, charset) one byte set per byte; null when {@link #ascii} is true. */
         private final boolean[][][] patterns;
-        /** Fast flat representation when {@link #ascii} is true. */
+        /** Non-ASCII last-byte dispatch: indices into {@link #patterns}; null when {@link #ascii} is true. */
+        private final int[][] nonAsciiByLast;
+        /** Fast flat representation for a single ASCII literal. */
         private final byte[] asciiLower;
         private final byte[] asciiUpper;
+        /** Fast flat representation for multiple ASCII literals (alternation prefilter). */
+        private final byte[][] multiLower;
+        private final byte[][] multiUpper;
+        /** Last-byte dispatch for {@link #multiLower}/{@link #multiUpper}. */
+        private final int[][] asciiByLast;
         final int shortest;
         final int longest;
         private final int[] shift = new int[256];
 
-        private ByteQuick(String text, boolean matchCase, boolean ascii, Charset[] charsets) {
+        private ByteQuick(List<String> literals, boolean matchCase, boolean ascii, Charset[] charsets) {
             this.ascii = ascii;
-            if (ascii) {
+            if (ascii && literals.size() == 1) {
+                String text = literals.get(0);
                 int n = text.length();
                 this.asciiLower = new byte[n];
                 this.asciiUpper = new byte[n];
-                for (int i = 0; i < n; i++) {
-                    char c = text.charAt(i);
-                    if (!matchCase && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) {
-                        this.asciiLower[i] = (byte) (c | 0x20);
-                        this.asciiUpper[i] = (byte) (c & ~0x20);
-                    } else {
-                        this.asciiLower[i] = (byte) c;
-                        this.asciiUpper[i] = (byte) c;
+                fillAscii(text, matchCase, asciiLower, asciiUpper);
+                this.multiLower = null;
+                this.multiUpper = null;
+                this.asciiByLast = null;
+                this.patterns = null;
+                this.nonAsciiByLast = null;
+                this.shortest = n;
+                this.longest = n;
+                java.util.Arrays.fill(shift, n);
+                for (int j = 0; j < n - 1; j++) {
+                    int step = n - 1 - j;
+                    int bl = asciiLower[j] & 0xFF;
+                    int bh = asciiUpper[j] & 0xFF;
+                    if (step < shift[bl]) {
+                        shift[bl] = step;
+                    }
+                    if (step < shift[bh]) {
+                        shift[bh] = step;
+                    }
+                }
+            } else if (ascii) {
+                int count = literals.size();
+                this.asciiLower = null;
+                this.asciiUpper = null;
+                this.multiLower = new byte[count][];
+                this.multiUpper = new byte[count][];
+                this.patterns = null;
+                this.nonAsciiByLast = null;
+                int lo = Integer.MAX_VALUE;
+                int hi = 0;
+                int[] counts = new int[256];
+                for (int p = 0; p < count; p++) {
+                    String text = literals.get(p);
+                    int n = text.length();
+                    byte[] low = new byte[n];
+                    byte[] high = new byte[n];
+                    fillAscii(text, matchCase, low, high);
+                    multiLower[p] = low;
+                    multiUpper[p] = high;
+                    lo = Math.min(lo, n);
+                    hi = Math.max(hi, n);
+                    int bl = low[n - 1] & 0xFF;
+                    int bh = high[n - 1] & 0xFF;
+                    counts[bl]++;
+                    if (bh != bl) {
+                        counts[bh]++;
+                    }
+                }
+                this.asciiByLast = new int[256][];
+                for (int b = 0; b < 256; b++) {
+                    if (counts[b] > 0) {
+                        asciiByLast[b] = new int[counts[b]];
+                        counts[b] = 0;
+                    }
+                }
+                for (int p = 0; p < count; p++) {
+                    int last = multiLower[p].length - 1;
+                    int bl = multiLower[p][last] & 0xFF;
+                    int bh = multiUpper[p][last] & 0xFF;
+                    asciiByLast[bl][counts[bl]++] = p;
+                    if (bh != bl) {
+                        asciiByLast[bh][counts[bh]++] = p;
+                    }
+                }
+                this.shortest = lo;
+                this.longest = hi;
+                java.util.Arrays.fill(shift, lo);
+                for (int p = 0; p < count; p++) {
+                    byte[] low = multiLower[p];
+                    byte[] high = multiUpper[p];
+                    int offset = low.length - lo;
+                    for (int j = 0; j < lo - 1; j++) {
+                        int step = lo - 1 - j;
+                        int bl = low[offset + j] & 0xFF;
+                        int bh = high[offset + j] & 0xFF;
+                        if (step < shift[bl]) {
+                            shift[bl] = step;
+                        }
+                        if (step < shift[bh]) {
+                            shift[bh] = step;
+                        }
                     }
                 }
             } else {
                 this.asciiLower = null;
                 this.asciiUpper = null;
-            }
-            patterns = new boolean[ascii ? 1 : charsets.length][][];
-            int lo = Integer.MAX_VALUE;
-            int hi = 0;
-            for (int k = 0; k < patterns.length; k++) {
-                java.util.Map<Character, boolean[][]> forms = forms(text, matchCase, charsets[k].newEncoder());
-                List<boolean[]> rows = new ArrayList<>();
-                for (char c : text.toCharArray()) {
-                    rows.addAll(java.util.Arrays.asList(forms.get(c)));
+                this.multiLower = null;
+                this.multiUpper = null;
+                this.asciiByLast = null;
+                List<boolean[][]> built = new ArrayList<>(literals.size() * charsets.length);
+                int lo = Integer.MAX_VALUE;
+                int hi = 0;
+                boolean[] widthMismatch = new boolean[1];
+                for (Charset charset : charsets) {
+                    java.util.Map<Character, boolean[][]> forms = forms(literals, matchCase, charset.newEncoder(),
+                            widthMismatch);
+                    if (widthMismatch[0]) {
+                        this.patterns = null;
+                        this.nonAsciiByLast = null;
+                        this.shortest = 0;
+                        this.longest = 0;
+                        return;
+                    }
+                    for (String text : literals) {
+                        List<boolean[]> rows = new ArrayList<>();
+                        for (char c : text.toCharArray()) {
+                            rows.addAll(java.util.Arrays.asList(forms.get(c)));
+                        }
+                        boolean[][] pat = rows.toArray(new boolean[0][]);
+                        built.add(pat);
+                        lo = Math.min(lo, pat.length);
+                        hi = Math.max(hi, pat.length);
+                    }
                 }
-                patterns[k] = rows.toArray(new boolean[0][]);
-                lo = Math.min(lo, patterns[k].length);
-                hi = Math.max(hi, patterns[k].length);
-            }
-            shortest = lo;
-            longest = hi;
-            // a byte at the end of the window may be the j-th of the last `shortest` bytes of any form
-            java.util.Arrays.fill(shift, shortest);
-            for (boolean[][] pattern : patterns) {
-                for (int j = 0; j < shortest - 1; j++) {
-                    boolean[] row = pattern[pattern.length - shortest + j];
+                this.patterns = built.toArray(new boolean[0][][]);
+                int[] counts = new int[256];
+                for (boolean[][] pattern : patterns) {
+                    boolean[] lastRow = pattern[pattern.length - 1];
                     for (int b = 0; b < 256; b++) {
-                        if (row[b]) {
-                            shift[b] = Math.min(shift[b], shortest - 1 - j);
+                        if (lastRow[b]) {
+                            counts[b]++;
                         }
                     }
+                }
+                this.nonAsciiByLast = new int[256][];
+                for (int b = 0; b < 256; b++) {
+                    if (counts[b] > 0) {
+                        nonAsciiByLast[b] = new int[counts[b]];
+                        counts[b] = 0;
+                    }
+                }
+                for (int p = 0; p < patterns.length; p++) {
+                    boolean[] lastRow = patterns[p][patterns[p].length - 1];
+                    for (int b = 0; b < 256; b++) {
+                        if (lastRow[b]) {
+                            nonAsciiByLast[b][counts[b]++] = p;
+                        }
+                    }
+                }
+                this.shortest = lo;
+                this.longest = hi;
+                // a byte at the end of the window may be the j-th of the last `shortest` bytes of any form
+                java.util.Arrays.fill(shift, lo);
+                for (boolean[][] pattern : patterns) {
+                    for (int j = 0; j < lo - 1; j++) {
+                        boolean[] row = pattern[pattern.length - lo + j];
+                        int step = lo - 1 - j;
+                        for (int b = 0; b < 256; b++) {
+                            if (row[b] && step < shift[b]) {
+                                shift[b] = step;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private static void fillAscii(String text, boolean matchCase, byte[] lower, byte[] upper) {
+            for (int i = 0; i < text.length(); i++) {
+                char c = text.charAt(i);
+                if (!matchCase && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) {
+                    lower[i] = (byte) (c | 0x20);
+                    upper[i] = (byte) (c & ~0x20);
+                } else {
+                    lower[i] = (byte) c;
+                    upper[i] = (byte) c;
                 }
             }
         }
@@ -1182,33 +1394,49 @@ public final class FileSearch {
          * BMP. A character the charset does not have is one byte with an empty set (unless a case form fills it), so
          * the scan never matches: the text cannot be there in that charset.
          */
-        private static java.util.Map<Character, boolean[][]> forms(String text, boolean matchCase,
-                                                                   java.nio.charset.CharsetEncoder encoder) {
+        private static java.util.Map<Character, boolean[][]> forms(List<String> literals, boolean matchCase,
+                                                                   java.nio.charset.CharsetEncoder encoder,
+                                                                   boolean[] widthMismatch) {
             java.util.Map<Character, boolean[][]> sets = new java.util.HashMap<>();
             java.util.Map<Character, List<boolean[][]>> byFold = new java.util.HashMap<>();
+            java.util.Set<boolean[][]> nonAsciiSets = new java.util.HashSet<>();
             boolean[] wanted = new boolean[Character.MAX_VALUE + 1];
-            for (char c : text.toCharArray()) {
-                if (sets.containsKey(c)) {
-                    continue;
-                }
-                byte[] bytes = encode(c, encoder);
-                boolean[][] set = new boolean[bytes == null ? 1 : bytes.length][256];
-                sets.put(c, set);
-                addForm(set, c, encoder);
-                if (!matchCase) {
-                    char folded = QuickText.fold(c);
-                    addForm(set, folded, encoder);
-                    byFold.computeIfAbsent(folded, f -> new ArrayList<>()).add(set);
-                    wanted[folded] = true;
+            for (String text : literals) {
+                for (int i = 0; i < text.length(); i++) {
+                    char c = text.charAt(i);
+                    if (sets.containsKey(c)) {
+                        continue;
+                    }
+                    byte[] bytes = encode(c, encoder);
+                    boolean[][] set = new boolean[bytes == null ? 1 : bytes.length][256];
+                    sets.put(c, set);
+                    if (c >= 128) {
+                        nonAsciiSets.add(set);
+                    }
+                    if (bytes == null && c >= 0x80 && c <= 0xFF && encoder.maxBytesPerChar() == 1.0f) {
+                        // LenientUtf8Reader maps an unmapped fallback byte 0x80..0xFF to its own code point
+                        set[0][c] = true;
+                    } else {
+                        addForm(set, c, encoder, false, widthMismatch);
+                    }
+                    if (!matchCase) {
+                        char folded = QuickText.fold(c);
+                        addForm(set, folded, encoder, c >= 128, widthMismatch);
+                        byFold.computeIfAbsent(folded, f -> new ArrayList<>()).add(set);
+                        wanted[folded] = true;
+                    }
                 }
             }
-            if (!matchCase) {
+            if (!matchCase && !widthMismatch[0]) {
                 for (int v = 0; v <= Character.MAX_VALUE; v++) {
                     char form = (char) v;
                     char folded = QuickText.fold(form);
                     if (wanted[folded]) {
                         for (boolean[][] set : byFold.get(folded)) {
-                            addForm(set, form, encoder);
+                            addForm(set, form, encoder, nonAsciiSets.contains(set), widthMismatch);
+                            if (widthMismatch[0]) {
+                                return sets;
+                            }
                         }
                     }
                 }
@@ -1224,26 +1452,47 @@ public final class FileSearch {
             return String.valueOf(c).getBytes(encoder.charset());
         }
 
-        /** Adds the bytes of {@code form} when it is as long as the character of {@code set}. */
-        private static void addForm(boolean[][] set, char form, java.nio.charset.CharsetEncoder encoder) {
+        /**
+         * Adds the bytes of {@code form} when it is as long as the character of {@code set}; flags
+         * {@code widthMismatch} when a non-ASCII literal character has an encodable case partner of another length
+         * (e.g. Kelvin sign U+212A vs ASCII k).
+         */
+        private static void addForm(boolean[][] set, char form, java.nio.charset.CharsetEncoder encoder,
+                                    boolean flagMismatch, boolean[] widthMismatch) {
             byte[] bytes = encode(form, encoder);
-            if (bytes != null && bytes.length == set.length) {
-                for (int k = 0; k < bytes.length; k++) {
-                    set[k][bytes[k] & 0xFF] = true;
+            if (bytes != null) {
+                if (bytes.length == set.length) {
+                    for (int k = 0; k < bytes.length; k++) {
+                        set[k][bytes[k] & 0xFF] = true;
+                    }
+                } else if (flagMismatch) {
+                    widthMismatch[0] = true;
                 }
             }
         }
 
         /**
-         * The text in one form per charset (one form for an ASCII text), or null when it cannot be searched this way
-         * (empty, several lines, characters beyond the BMP, too long).
+         * The literals in one form per charset (one form per literal for ASCII), or null when they cannot be searched
+         * this way (empty, several lines, characters beyond the BMP, replacement char U+FFFD, cross-width non-ASCII
+         * case forms, too long).
          */
-        static ByteQuick of(String text, boolean matchCase, Charset... charsets) {
-            if (text.isEmpty() || text.indexOf('\n') >= 0 || text.chars().anyMatch(c -> Character.isSurrogate((char) c))
-                    || text.getBytes(StandardCharsets.UTF_8).length > MAX_BYTES) {
+        static ByteQuick of(List<String> literals, boolean matchCase, Charset... charsets) {
+            if (literals.isEmpty()) {
                 return null;
             }
-            return new ByteQuick(text, matchCase, text.chars().allMatch(c -> c < 128), charsets);
+            boolean allAscii = true;
+            for (String text : literals) {
+                if (text.isEmpty() || text.indexOf('\n') >= 0 || text.indexOf('\uFFFD') >= 0
+                        || text.chars().anyMatch(c -> Character.isSurrogate((char) c))
+                        || text.getBytes(StandardCharsets.UTF_8).length > MAX_BYTES) {
+                    return null;
+                }
+                if (allAscii && !text.chars().allMatch(c -> c < 128)) {
+                    allAscii = false;
+                }
+            }
+            ByteQuick quick = new ByteQuick(literals, matchCase, allAscii, charsets);
+            return quick.shortest == 0 ? null : quick;
         }
 
         static byte[] buffer() {
@@ -1287,23 +1536,63 @@ public final class FileSearch {
          */
         long find(byte[] buf, int from, int length) {
             if (ascii) {
-                return findAscii(buf, from, length);
+                return asciiLower != null ? findAscii(buf, from, length) : findAsciiMulti(buf, from, length);
             }
             boolean[][][] patterns = this.patterns;
+            int[][] byLast = this.nonAsciiByLast;
             int[] shift = this.shift;
             for (int i = from; i < length; ) {
                 int c = buf[i] & 0xFF;
-                for (boolean[][] pattern : patterns) {
-                    int last = pattern.length - 1;
-                    if (pattern[last][c] && i >= last) {
-                        int j = last - 1;
-                        int k = i - 1;
-                        while (j >= 0 && pattern[j][buf[k] & 0xFF]) {
-                            j--;
-                            k--;
+                int[] bucket = byLast[c];
+                if (bucket != null) {
+                    for (int p : bucket) {
+                        boolean[][] pattern = patterns[p];
+                        int last = pattern.length - 1;
+                        if (i >= last) {
+                            int j = last - 1;
+                            int k = i - 1;
+                            while (j >= 0 && pattern[j][buf[k] & 0xFF]) {
+                                j--;
+                                k--;
+                            }
+                            if (j < 0) {
+                                return ((long) (k + 1) << 32) | i;
+                            }
                         }
-                        if (j < 0) {
-                            return ((long) (k + 1) << 32) | i;
+                    }
+                }
+                i += shift[c];
+            }
+            return -1L;
+        }
+
+        private long findAsciiMulti(byte[] buf, int from, int length) {
+            int[][] byLast = this.asciiByLast;
+            byte[][] lows = this.multiLower;
+            byte[][] highs = this.multiUpper;
+            int[] shift = this.shift;
+            for (int i = from; i < length; ) {
+                int c = buf[i] & 0xFF;
+                int[] bucket = byLast[c];
+                if (bucket != null) {
+                    for (int p : bucket) {
+                        byte[] lo = lows[p];
+                        int last = lo.length - 1;
+                        if (i >= last) {
+                            byte[] hi = highs[p];
+                            int j = last - 1;
+                            int k = i - 1;
+                            while (j >= 0) {
+                                byte b = buf[k];
+                                if (b != lo[j] && b != hi[j]) {
+                                    break;
+                                }
+                                j--;
+                                k--;
+                            }
+                            if (j < 0) {
+                                return ((long) (k + 1) << 32) | i;
+                            }
                         }
                     }
                 }

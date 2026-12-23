@@ -422,25 +422,251 @@ class FileSearchTest {
     }
 
     @Test
-    void regexLiteralExtractsOnlyGuaranteedLiterals() {
-        assertEquals("total instances: ", RegexLiteral.required("total instances: [0-9]+"));
-        assertEquals("ERROR ", RegexLiteral.required("^ERROR [0-9]+$"));
-        assertEquals("foo.bar", RegexLiteral.required("foo\\.bar\\d+"));
-        assertEquals("hello", RegexLiteral.required("(?:hello)\\s+world?"));
-        assertEquals("ab", RegexLiteral.required("abc?"));
-        assertEquals("ab", RegexLiteral.required("ab+c"));
-        assertEquals("foo", RegexLiteral.required("\\Qfoo\\E\\d+"));
-        // Unsafe / no guaranteed >=2 literal -> null
-        assertEquals(null, RegexLiteral.required("foo|bar"));
-        assertEquals(null, RegexLiteral.required("[0-9]{4}-[0-9]{2}"));
-        assertEquals(null, RegexLiteral.required("(?i)hello"));
-        assertEquals(null, RegexLiteral.required("(?x)hello world"));
-        assertEquals(null, RegexLiteral.required("(?:foo)?"));
-        assertEquals(null, RegexLiteral.required("a*b*"));
+    void regexLiteralExtractsGuaranteedLiteralsIncludingInlineFlagsAndAlternations() {
+        assertEquals(new RegexLiteral.Plan(List.of("total instances: "), false),
+                RegexLiteral.plan("total instances: [0-9]+"));
+        assertEquals(new RegexLiteral.Plan(List.of("ERROR "), false),
+                RegexLiteral.plan("^ERROR [0-9]+$"));
+        assertEquals(new RegexLiteral.Plan(List.of("foo.bar"), false),
+                RegexLiteral.plan("foo\\.bar\\d+"));
+        assertEquals(new RegexLiteral.Plan(List.of("hello"), false),
+                RegexLiteral.plan("(?:hello)\\s+world?"));
+        assertEquals(new RegexLiteral.Plan(List.of("ab"), false), RegexLiteral.plan("abc?"));
+        assertEquals(new RegexLiteral.Plan(List.of("ab"), false), RegexLiteral.plan("ab+c"));
+        assertEquals(new RegexLiteral.Plan(List.of("foo"), false), RegexLiteral.plan("\\Qfoo\\E\\d+"));
+        assertEquals(new RegexLiteral.Plan(List.of("xay"), false), RegexLiteral.plan("x(a)y"));
+        // Inline flags (except (?x)) and alternations
+        assertEquals(new RegexLiteral.Plan(List.of("hello"), true), RegexLiteral.plan("(?i)hello"));
+        assertEquals(new RegexLiteral.Plan(List.of("hello"), false), RegexLiteral.plan("(?-i)hello"));
+        assertEquals(new RegexLiteral.Plan(List.of("foo", "bar"), true), RegexLiteral.plan("(?i:foo|bar)"));
+        assertEquals(new RegexLiteral.Plan(List.of("foo", "bar"), false), RegexLiteral.plan("foo|bar"));
+        assertEquals(new RegexLiteral.Plan(List.of("ALPHA_ONE", "BETA_TWO", "GAMMA_THREE"), true),
+                RegexLiteral.plan("(?i).*(ALPHA_ONE|BETA_TWO|GAMMA_THREE).*"));
+        // Subsumption collapses foo_bar|foo to just foo
+        assertEquals(new RegexLiteral.Plan(List.of("foo"), false), RegexLiteral.plan("foo_bar|foo"));
+        // >64 branches with a shared prefix fall back to the longest common substring
+        StringBuilder many = new StringBuilder();
+        for (int i = 10; i < 90; i++) {
+            if (i > 10) {
+                many.append('|');
+            }
+            many.append("SIGNAL_PREFIX_").append(i);
+        }
+        assertEquals(new RegexLiteral.Plan(List.of("SIGNAL_PREFIX_"), false), RegexLiteral.plan(many.toString()));
+        // >64 branches with no common >=2 substring -> null
+        StringBuilder disjoint = new StringBuilder();
+        for (int i = 0; i < 70; i++) {
+            if (i > 0) {
+                disjoint.append('|');
+            }
+            disjoint.append((char) ('A' + (i / 26))).append((char) ('a' + (i % 26))).append(i);
+        }
+        assertEquals(null, RegexLiteral.plan(disjoint.toString()));
+        assertEquals(null, RegexLiteral.plan("foo|\\d+"));
+        assertEquals(null, RegexLiteral.plan("foo|a"));
+        assertEquals(null, RegexLiteral.plan("[0-9]{4}-[0-9]{2}"));
+        assertEquals(null, RegexLiteral.plan("(?x)hello world"));
+        assertEquals(null, RegexLiteral.plan("(?:foo)?"));
+        assertEquals(null, RegexLiteral.plan("a*b*"));
         // a quantified group is there at least once, not exactly once between its neighbours
-        assertEquals("ab", RegexLiteral.required("x(ab)+y"));
-        assertEquals("ab", RegexLiteral.required("x(ab){2}y"));
-        assertEquals("cde", RegexLiteral.required("(ab)+cde"));
+        assertEquals(new RegexLiteral.Plan(List.of("ab"), false), RegexLiteral.plan("x(ab)+y"));
+        assertEquals(new RegexLiteral.Plan(List.of("ab"), false), RegexLiteral.plan("x(ab){2}y"));
+        assertEquals(new RegexLiteral.Plan(List.of("cde"), false), RegexLiteral.plan("(ab)+cde"));
+    }
+
+    @Test
+    void stripWildcardsRemovesOnlyRedundantUnanchoredTopLevelDotStar() {
+        assertEquals("(?i)(ALPHA_ONE|BETA_TWO)", RegexLiteral.stripWildcards("(?i).*(ALPHA_ONE|BETA_TWO).*"));
+        assertEquals("(?i)(ALPHA_ONE|BETA_TWO)", RegexLiteral.stripWildcards("(?i).*?(ALPHA_ONE|BETA_TWO).*?"));
+        assertEquals("foo|bar", RegexLiteral.stripWildcards(".*foo|bar.*"));
+        assertEquals("(?i)foo", RegexLiteral.stripWildcards(".*(?i)foo.*"));
+        assertEquals("foo\\\\", RegexLiteral.stripWildcards("foo\\\\.*"));
+        // Must NOT strip possessive, escaped dot, anchored, comments mode, bare .*, or invalid syntax
+        assertEquals(".*+foo", RegexLiteral.stripWildcards(".*+foo"));
+        assertEquals("foo\\.*", RegexLiteral.stripWildcards("foo\\.*"));
+        assertEquals("^.*foo.*$", RegexLiteral.stripWildcards("^.*foo.*$"));
+        assertEquals("^.*", RegexLiteral.stripWildcards("^.*"));
+        assertEquals(".*$", RegexLiteral.stripWildcards(".*$"));
+        assertEquals("(?x) .* foo .*", RegexLiteral.stripWildcards("(?x) .* foo .*"));
+        assertEquals(".*", RegexLiteral.stripWildcards(".*"));
+        assertEquals("(?i).*", RegexLiteral.stripWildcards("(?i).*"));
+        assertEquals(".*|foo", RegexLiteral.stripWildcards(".*|foo"));
+        assertEquals("foo|.*", RegexLiteral.stripWildcards("foo|.*"));
+        assertEquals(".*(foo", RegexLiteral.stripWildcards(".*(foo"));
+        assertEquals(".*(?:(?=(a))X|b\\1)", RegexLiteral.stripWildcards(".*(?:(?=(a))X|b\\1)"));
+        assertEquals(".*\\Q\\E?foo", RegexLiteral.stripWildcards(".*\\Q\\E?foo"));
+    }
+
+    @Test
+    void inlineIgnoreCaseAlternationWithDotStarMatchesInArchivesAndPlainFiles() throws Exception {
+        String longPrefix = "p".repeat(300);
+        String longSuffix = "s".repeat(300);
+        String content = "line1 nothing\n"
+                + longPrefix + " alpha_one " + longSuffix + "\n"
+                + "line3 beta_two value\n"
+                + "line4 BETA_TWO_EXTRA\n";
+        Fixtures.file(root, "plain.txt", content);
+        zip("bundle.zip", "sub/data.txt", content, "sub/other.txt", "nothing here\n");
+
+        String regex = "(?i).*(ALPHA_ONE|BETA_TWO).*";
+        // Even with matchCase=true on the query, (?i) inside the regex must still match lowercase via the prefilter
+        last = new FileSearch(new Query(root, "*", true, regex, true, true, true, FileSearch.UNLIMITED,
+                FileSearch.UNLIMITED, relative -> false, org.ds.tuifileman.ignore.IgnoreMatcher.NONE));
+        last.run();
+        List<Hit> hits = new ArrayList<>();
+        for (Hit hit; (hit = last.poll()) != null; ) {
+            hits.add(hit);
+        }
+        hits.sort(FileSearch.BY_PATH);
+        assertEquals(List.of("data.txt", "plain.txt"), hits.stream().map(Hit::name).toList());
+        for (Hit hit : hits) {
+            assertEquals(List.of(2, 3, 4), lineNumbers(hit), hit.name());
+            // Stripping .* centers the snippet around the actual match instead of dumping the whole 611-char line
+            String snippet = hit.matches().get(0).snippet();
+            assertTrue(snippet.contains("alpha_one"), hit.name() + ": " + snippet);
+            assertTrue(snippet.length() <= 220, "snippet should be windowed around match: " + snippet.length());
+        }
+    }
+
+    @Test
+    void nonAsciiAlternationMatchesUtf8AndFallbackEncodings() throws Exception {
+        write(root.resolve("utf8.txt"), "first\ncaf\u00e9 latte\n".getBytes(StandardCharsets.UTF_8));
+        write(root.resolve("cp1252.txt"), "first\nGR\u00dc\u00dfE hier\n".getBytes(CP1252));
+        write(root.resolve("none.txt"), "plain ascii\n".getBytes(StandardCharsets.US_ASCII));
+
+        List<Hit> hits = search("(?i).*(caf\u00e9|gr\u00fc\u00dfe).*", true, true, FileSearch.UNLIMITED);
+        assertEquals(List.of("cp1252.txt", "utf8.txt"), hits.stream().map(Hit::name).sorted().toList());
+        assertEquals(2, hits.get(0).line());
+        assertEquals(2, hits.get(1).line());
+    }
+
+    @Test
+    void regexEdgeCasesMatchDirectPatternParity() throws Exception {
+        // Backreference observing backtracking order with leading .*
+        assertRegexParity(".*(?:(?=(a))X|b\\1)", false, "ba\n".getBytes(StandardCharsets.UTF_8), List.of(1));
+        // Empty \Q\E quantifier attachment
+        assertRegexParity(".*\\Q\\E?foo", false, "foo\n".getBytes(StandardCharsets.UTF_8), List.of(1));
+        assertRegexParity("foo|ab\\Q\\E?", false, "a\n".getBytes(StandardCharsets.UTF_8), List.of(1));
+        // Multi-char \c) escape inside a group
+        assertRegexParity("(\\c)foo|bar)", false, "bar\n".getBytes(StandardCharsets.UTF_8), List.of(1));
+        // Cross-width Unicode case folding and subsumption
+        assertRegexParity("(?i)Kx|\u212Ax", true, "\u212Ax\n".getBytes(StandardCharsets.UTF_8), List.of(1));
+        assertRegexParity("(?iu)kelvin|other", true, "\u212Aelvin\n".getBytes(StandardCharsets.UTF_8), List.of(1));
+        assertRegexParity("(?iu)\u212A\u00e9|zz", true, "k\u00e9\n".getBytes(StandardCharsets.UTF_8), List.of(1));
+        // Mixed UTF-8 and cp1252 bytes within a single literal (after an ASCII header)
+        byte[] mixedCafeEuro = new byte[] {'c', 'a', 'f', (byte) 0xC3, (byte) 0xA9, (byte) 0x80, '\n'};
+        assertRegexParity("caf\u00e9\u20ac|never", false, concat(asciiHeader(), mixedCafeEuro), List.of(201));
+        byte[] mixedTwoNonAscii = new byte[] {(byte) 0xC3, (byte) 0xA9, (byte) 0x80, '\n'};
+        assertRegexParity("\u00e9\u20ac|never", false, concat(asciiHeader(), mixedTwoNonAscii), List.of(201));
+        // Replacement char U+FFFD produced by unmapped cp1252 byte 0x81 in a cp1252-sniffed file
+        byte[] unmappedCp1252 = new byte[] {'a', 'b', (byte) 0x81, '\n'};
+        assertRegexParity("ab\uFFFD|never", false, unmappedCp1252, CP1252, List.of(1));
+        // Unmapped cp1252 byte 0x81 after an ASCII header keeps its byte value U+0081 in LenientUtf8Reader
+        assertRegexParity("ab\u0081|never", false, concat(asciiHeader(), unmappedCp1252), List.of(201));
+        // Bare trailing CR at EOF (no LF) must not be stripped
+        assertRegexParity("foo\\r\\z|bar", false, "foo\r".getBytes(StandardCharsets.US_ASCII), List.of(1));
+    }
+
+    @Test
+    void unequalLengthAlternationAcrossBlockBoundaryInPlainFileAndZip() throws Exception {
+        StringBuilder body = new StringBuilder();
+        int line = 1;
+        int boundary = (1 << 20) - 20;
+        while (body.length() < boundary) {
+            body.append("filler line ").append(line++).append('\n');
+        }
+        int hit1 = line++;
+        body.append("prefix LONG_ALTERNATIVE_SIGNAL_NAME suffix\r\n");
+        int hit2 = line++;
+        body.append("prefix ab suffix\n");
+        String content = body.toString();
+
+        Path dir = Files.createDirectories(root.resolve("boundary-alt"));
+        Fixtures.file(dir, "plain.txt", content);
+        Path archive = dir.resolve("pack.zip");
+        try (OutputStream out = Files.newOutputStream(archive); ZipOutputStream zos = new ZipOutputStream(out)) {
+            zos.putNextEntry(new ZipEntry("inside.txt"));
+            zos.write(content.getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+
+        String regex = "(?i).*(LONG_ALTERNATIVE_SIGNAL_NAME|ab).*";
+        for (boolean all : new boolean[] {false, true}) {
+            last = new FileSearch(new Query(dir, "*", true, regex, false, true, all, FileSearch.UNLIMITED,
+                    FileSearch.UNLIMITED, relative -> false, org.ds.tuifileman.ignore.IgnoreMatcher.NONE));
+            last.run();
+            List<Hit> hits = new ArrayList<>();
+            for (Hit hit; (hit = last.poll()) != null; ) {
+                hits.add(hit);
+            }
+            hits.sort(FileSearch.BY_PATH);
+            assertEquals(List.of("inside.txt", "plain.txt"), hits.stream().map(Hit::name).toList(), "all=" + all);
+            List<Integer> expected = all ? List.of(hit1, hit2) : List.of(hit1);
+            for (Hit hit : hits) {
+                assertEquals(expected, lineNumbers(hit), hit.name() + " all=" + all);
+            }
+        }
+    }
+
+    @Test
+    void utf16BomFilesMatchSingleAndMultiLiteralRegexes() throws Exception {
+        Files.write(root.resolve("u16.txt"), "\uFEFFfirst\nhello world\nALPHA_ONE here\n".getBytes(StandardCharsets.UTF_16LE));
+
+        List<Hit> single = search("(?i).*hello.*", true, true, FileSearch.UNLIMITED);
+        assertEquals(1, single.size());
+        assertEquals(List.of(2), lineNumbers(single.get(0)));
+
+        List<Hit> multi = search("(?i).*(alpha_one|beta_two).*", true, true, FileSearch.UNLIMITED);
+        assertEquals(1, multi.size());
+        assertEquals(List.of(3), lineNumbers(multi.get(0)));
+    }
+
+    private static byte[] concat(byte[] a, byte[] b) {
+        byte[] out = new byte[a.length + b.length];
+        System.arraycopy(a, 0, out, 0, a.length);
+        System.arraycopy(b, 0, out, a.length, b.length);
+        return out;
+    }
+
+    private void assertRegexParity(String regex, boolean matchCase, byte[] bytes, List<Integer> expectedLines)
+            throws Exception {
+        assertRegexParity(regex, matchCase, bytes, StandardCharsets.UTF_8, expectedLines);
+    }
+
+    private void assertRegexParity(String regex, boolean matchCase, byte[] bytes, Charset decodeAs,
+                                   List<Integer> expectedLines) throws Exception {
+        // Verify expectedLines against direct Pattern execution on decoded lines
+        int flags = matchCase ? 0 : java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.UNICODE_CASE;
+        java.util.regex.Pattern direct = java.util.regex.Pattern.compile(regex, flags);
+        String decoded = decodeAs == StandardCharsets.UTF_8
+                ? LenientUtf8Reader.decode(bytes, bytes.length, LenientUtf8Reader.table(CP1252))
+                : new String(bytes, decodeAs);
+        List<Integer> directLines = new ArrayList<>();
+        int num = 1;
+        int pos = 0;
+        while (pos < decoded.length()) {
+            int nl = decoded.indexOf('\n', pos);
+            String line = nl < 0 ? decoded.substring(pos)
+                    : decoded.substring(pos, nl > pos && decoded.charAt(nl - 1) == '\r' ? nl - 1 : nl);
+            if (direct.matcher(line).find()) {
+                directLines.add(num);
+            }
+            if (nl < 0) {
+                break;
+            }
+            pos = nl + 1;
+            num++;
+        }
+        assertEquals(expectedLines, directLines, "direct Pattern sanity check for " + regex);
+
+        Path dir = Files.createTempDirectory(root, "parity");
+        write(dir.resolve("case.txt"), bytes);
+        last = new FileSearch(new Query(dir, "*", false, regex, matchCase, true, true, FileSearch.UNLIMITED,
+                FileSearch.UNLIMITED, relative -> false, org.ds.tuifileman.ignore.IgnoreMatcher.NONE));
+        last.run();
+        Hit hit = last.poll();
+        assertNotNull(hit, "expected match for " + regex);
+        assertEquals(directLines, lineNumbers(hit), regex);
     }
 
     @Test
