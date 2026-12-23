@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.13.1
+
+- `find --regex`: faster search in plain files and archives for patterns with leading/trailing `.*` or `.*?`, inline
+  flags such as `(?i)` / `(?-i)` / `(?i:...)`, and alternations such as `(A|B|C)`. Redundant unanchored top-level `.*`
+  is stripped before matching (avoiding quadratic backtracking and keeping snippets centered on the match), and the
+  byte prefilter now scans for all required alternative literals in one pass.
+- `find --regex`: a bare trailing `\r` at end of file (without `\n`) is no longer stripped before matching in the
+  prefiltered byte path.
+
 ## 0.13.0
 
 - Directory sync (`Ctrl+F9`): `Ctrl+F3` compares the two files of the item under the cursor in the file compare view;
